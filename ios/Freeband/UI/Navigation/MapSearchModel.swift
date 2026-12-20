@@ -71,15 +71,15 @@ enum MapQuickCategory: String, CaseIterable, Identifiable {
         }
     }
 
-    var searchQuery: String {
+    var poiCategories: [MKPointOfInterestCategory] {
         switch self {
-        case .restaurant: return "Nhà hàng"
-        case .shopping: return "Trung tâm mua sắm"
-        case .cafe: return "Quán cà phê"
-        case .hotel: return "Khách sạn"
-        case .gasStation: return "Trạm xăng"
-        case .parking: return "Bãi đỗ xe"
-        case .hospital: return "Bệnh viện"
+        case .restaurant: return [.restaurant]
+        case .shopping: return [.store]
+        case .cafe: return [.cafe, .bakery]
+        case .hotel: return [.hotel]
+        case .gasStation: return [.gasStation]
+        case .parking: return [.parking]
+        case .hospital: return [.hospital]
         }
     }
 }
@@ -227,11 +227,15 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
     @Published private(set) var errorMessage: String?
     @Published private(set) var history: [SearchHistoryEntry] = []
     @Published private(set) var savedPlaces: [StoredPlace] = []
+    @Published var showSearchThisArea = false
+
+    private var lastCategorySearchCenter: CLLocationCoordinate2D?
 
     var currentRegion: MKCoordinateRegion? {
         didSet {
             if let region = currentRegion {
                 completer.region = region
+                updateSearchThisAreaVisibility(for: region.center)
             }
         }
     }
@@ -279,22 +283,69 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
         execute(request: request, category: nil, selectFirst: true, onDone: onDone)
     }
 
-    func toggleCategory(_ category: MapQuickCategory, onRegionReady: @escaping (MapPlaceResult?) -> Void) {
+    /// Searches genuine POIs of the selected category using `MKLocalPointsOfInterestRequest`
+    /// and `MKPointOfInterestFilter`, strictly filtered and sorted by distance.
+    /// Never auto-selects the first result and never moves the camera.
+    func toggleCategory(_ category: MapQuickCategory, userLocation: CLLocation?, isFollowingUser: Bool) {
         if selectedCategory == category {
             clearSearch()
-            onRegionReady(nil)
             return
         }
         selectedCategory = category
         selectedPlace = nil
-        runLocalSearch(naturalLanguageQuery: category.searchQuery, category: category, selectFirst: false) { [weak self] in
-            onRegionReady(self?.results.first)
+        showSearchThisArea = false
+
+        if isFollowingUser, let userLocation {
+            runCategorySearch(
+                category: category,
+                center: userLocation.coordinate,
+                initialRadius: 2000,
+                maxRadius: 5000,
+                sortReference: userLocation
+            )
+        } else if let region = currentRegion {
+            let radius = Self.radius(for: region, maxRadius: 10000)
+            let centerLoc = CLLocation(latitude: region.center.latitude, longitude: region.center.longitude)
+            runCategorySearch(
+                category: category,
+                center: region.center,
+                initialRadius: radius,
+                maxRadius: radius,
+                sortReference: userLocation ?? centerLoc
+            )
+        } else if let userLocation {
+            runCategorySearch(
+                category: category,
+                center: userLocation.coordinate,
+                initialRadius: 2000,
+                maxRadius: 5000,
+                sortReference: userLocation
+            )
+        } else {
+            errorMessage = "Không tìm thấy địa điểm trong khu vực này"
+            results = []
         }
+    }
+
+    func searchCategoryInCurrentArea(userLocation: CLLocation?) {
+        guard let category = selectedCategory, let region = currentRegion else { return }
+        showSearchThisArea = false
+        selectedPlace = nil
+        let radius = Self.radius(for: region, maxRadius: 10000)
+        let centerLoc = CLLocation(latitude: region.center.latitude, longitude: region.center.longitude)
+        runCategorySearch(
+            category: category,
+            center: region.center,
+            initialRadius: radius,
+            maxRadius: radius,
+            sortReference: userLocation ?? centerLoc
+        )
     }
 
     func selectStoredPlace(_ place: StoredPlace) {
         let result = MapPlaceResult(stored: place)
         selectedCategory = nil
+        showSearchThisArea = false
         results = [result]
         selectedPlace = result
         addHistory(query: place.name, subtitle: place.subtitle)
@@ -305,6 +356,8 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
         activeSearch = nil
         selectedCategory = nil
         selectedPlace = nil
+        showSearchThisArea = false
+        lastCategorySearchCenter = nil
         results = []
         errorMessage = nil
         isSearching = false
@@ -377,6 +430,119 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
     }
 
     // MARK: - Private
+
+    private func runCategorySearch(
+        category: MapQuickCategory,
+        center: CLLocationCoordinate2D,
+        initialRadius: CLLocationDistance,
+        maxRadius: CLLocationDistance,
+        sortReference: CLLocation
+    ) {
+        activeSearch?.cancel()
+        isSearching = true
+        errorMessage = nil
+        lastCategorySearchCenter = center
+
+        let request = MKLocalPointsOfInterestRequest(center: center, radius: initialRadius)
+        request.pointOfInterestFilter = MKPointOfInterestFilter(including: category.poiCategories)
+
+        #if DEBUG
+        print(String(
+            format: "[POI SEARCH] category=%@ center=(%.6f, %.6f) radius=%.0fm",
+            category.rawValue, center.latitude, center.longitude, initialRadius
+        ))
+        #endif
+
+        let search = MKLocalSearch(request: request)
+        activeSearch = search
+        let centerLocation = CLLocation(latitude: center.latitude, longitude: center.longitude)
+
+        search.start { [weak self] response, error in
+            Task { @MainActor in
+                guard let self else { return }
+                if let error {
+                    #if DEBUG
+                    print("[POI SEARCH] error=\(error.localizedDescription)")
+                    #endif
+                    if initialRadius < maxRadius {
+                        self.runCategorySearch(
+                            category: category,
+                            center: center,
+                            initialRadius: maxRadius,
+                            maxRadius: maxRadius,
+                            sortReference: sortReference
+                        )
+                        return
+                    }
+                    self.isSearching = false
+                    self.results = []
+                    self.errorMessage = "Không tìm thấy địa điểm trong khu vực này"
+                    return
+                }
+
+                // Strictly keep only POIs inside the requested radius.
+                let items = (response?.mapItems ?? []).filter { item in
+                    let itemLoc = CLLocation(
+                        latitude: item.placemark.coordinate.latitude,
+                        longitude: item.placemark.coordinate.longitude
+                    )
+                    return itemLoc.distance(from: centerLocation) <= initialRadius * 1.15
+                }
+
+                if items.isEmpty && initialRadius < maxRadius {
+                    self.runCategorySearch(
+                        category: category,
+                        center: center,
+                        initialRadius: maxRadius,
+                        maxRadius: maxRadius,
+                        sortReference: sortReference
+                    )
+                    return
+                }
+
+                let sorted = items
+                    .sorted { a, b in
+                        let locA = CLLocation(latitude: a.placemark.coordinate.latitude, longitude: a.placemark.coordinate.longitude)
+                        let locB = CLLocation(latitude: b.placemark.coordinate.latitude, longitude: b.placemark.coordinate.longitude)
+                        return locA.distance(from: sortReference) < locB.distance(from: sortReference)
+                    }
+                    .map { MapPlaceResult(mapItem: $0, category: category) }
+
+                #if DEBUG
+                print("[POI SEARCH] found=\(sorted.count) category=\(category.rawValue)")
+                for item in sorted.prefix(5) {
+                    let loc = CLLocation(latitude: item.coordinate.latitude, longitude: item.coordinate.longitude)
+                    print(String(format: "  - %@ (%.0fm)", item.name, loc.distance(from: sortReference)))
+                }
+                #endif
+
+                self.isSearching = false
+                self.results = sorted
+                if sorted.isEmpty {
+                    self.errorMessage = "Không tìm thấy địa điểm trong khu vực này"
+                }
+            }
+        }
+    }
+
+    private func updateSearchThisAreaVisibility(for newCenter: CLLocationCoordinate2D) {
+        guard selectedCategory != nil, let lastCenter = lastCategorySearchCenter else {
+            showSearchThisArea = false
+            return
+        }
+        let a = CLLocation(latitude: lastCenter.latitude, longitude: lastCenter.longitude)
+        let b = CLLocation(latitude: newCenter.latitude, longitude: newCenter.longitude)
+        if b.distance(from: a) > 350 {
+            showSearchThisArea = true
+        }
+    }
+
+    private static func radius(for region: MKCoordinateRegion, maxRadius: CLLocationDistance) -> CLLocationDistance {
+        let halfLatMeters = region.span.latitudeDelta * 111_000 / 2
+        let halfLonMeters = region.span.longitudeDelta * 111_000 * cos(region.center.latitude * .pi / 180) / 2
+        let computed = max(halfLatMeters, halfLonMeters)
+        return min(max(computed, 800), maxRadius)
+    }
 
     private func runLocalSearch(
         naturalLanguageQuery: String,

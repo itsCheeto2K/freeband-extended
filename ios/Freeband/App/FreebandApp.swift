@@ -56,6 +56,7 @@ struct RootView: View {
                     if session.isDemo { DemoBanner() }
                     TabView(selection: $router.tab) {
                         NavigationMapView()
+                            .toolbar(router.hidesTabBar ? .hidden : .visible, for: .tabBar)
                             .tabItem { Label("Navigation", systemImage: "map") }
                             .tag(AppTab.navigation)
                         BandView()

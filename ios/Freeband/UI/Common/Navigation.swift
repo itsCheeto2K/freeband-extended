@@ -36,6 +36,7 @@ final class AppRouter: ObservableObject {
     @Published var bandPath: [Route] = []
     @Published var showsLive = false
     @Published var addingBand = false
+    @Published var hidesTabBar = false
     /// When the running live session ends (BandLink stops live after `liveLimit`).
     @Published var liveEndsAt: Date?
     /// The band was asked to vibrate; cleared by Stop or after a minute.
