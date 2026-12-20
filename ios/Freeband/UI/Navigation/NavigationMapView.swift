@@ -1,23 +1,27 @@
 import CoreLocation
 import MapKit
+import SwiftData
 import SwiftUI
 import UIKit
 
-/// Live Apple Maps view with Google Maps-inspired search, category POI search,
-/// custom blue location dot + accuracy circle + heading cone, floating map controls,
-/// and a non-dimming 3-detent Place Detail Bottom Sheet.
+/// Single unified Map view supporting Exploring, Place Detail, Route Preview,
+/// Calculating Route, Active Navigation, and Arrived modes without recreating the Map.
 struct NavigationMapView: View {
     @EnvironmentObject private var router: AppRouter
+    @EnvironmentObject private var model: AppModel
+    @Query(sort: \Band.addedAt) private var bands: [Band]
+    @AppStorage("selectedBand") private var selectedBand = ""
+
     @StateObject private var location = NavigationLocationManager()
     @StateObject private var searchModel = MapSearchModel()
     @StateObject private var preferences = MapPreferences()
     @StateObject private var placeVM = PlaceDetailViewModel()
+    @StateObject private var nav = NavigationCoordinator()
 
     @State private var position: MapCameraPosition = .automatic
     @State private var selectedMapFeature: MapFeature?
     @State private var isSearchPresented = false
     @State private var searchFromVoice = false
-    @State private var isNavigating = false
     @State private var isLayersPresented = false
     @State private var isSavedPlacesPresented = false
     @State private var currentCamera: MapCamera?
@@ -34,13 +38,17 @@ struct NavigationMapView: View {
     private let overlayAnimation = Animation.easeInOut(duration: 0.25)
     private static let defaultFollowDistance: CLLocationDistance = 1200
 
-    private var isShowingDetailSheet: Bool {
-        placeVM.isPresented && !isNavigating && !isSearchPresented
+    private var activeBand: Band? {
+        bands.first { $0.id.uuidString == selectedBand } ?? bands.first
+    }
+
+    private var isInFullScreenFlow: Bool {
+        nav.mode != .exploring
     }
 
     var body: some View {
         ZStack(alignment: .top) {
-            // Map always renders behind the entire search & sheet UI
+            // Single persistent Map instance across all navigation modes
             Map(position: $position, selection: $selectedMapFeature) {
                 // Real meter-based GPS accuracy circle
                 if let userLoc = location.lastLocation,
@@ -50,13 +58,40 @@ struct NavigationMapView: View {
                         .stroke(Color(hex: 0x4285F4).opacity(0.32), lineWidth: 1)
                 }
 
-                // Route preview polyline from MKDirections
-                if let route = placeVM.routePreview?.route {
-                    MapPolyline(route.polyline)
-                        .stroke(PlaceDetailTheme.brightTeal, lineWidth: 6)
+                // Route Preview polylines (alternates darker/translucent, selected bright cyan/teal)
+                if nav.mode == .routePreview {
+                    ForEach(Array(nav.routeOptions.enumerated()), id: \.offset) { idx, route in
+                        if idx != nav.selectedRouteIndex {
+                            MapPolyline(route.polyline)
+                                .stroke(Color(hex: 0x2C5F8A).opacity(0.55), lineWidth: 5)
+                        }
+                    }
+                    if let selected = nav.selectedRoute {
+                        MapPolyline(selected.polyline)
+                            .stroke(PlaceDetailTheme.brightTeal, lineWidth: 7)
+                    }
+                    ForEach(Array(nav.routeOptions.enumerated()), id: \.offset) { idx, route in
+                        Annotation("", coordinate: NavigationCoordinator.midpoint(of: route.polyline), anchor: .center) {
+                            RouteETALabel(
+                                durationText: NavigationCoordinator.formatDuration(route.expectedTravelTime),
+                                isSelected: idx == nav.selectedRouteIndex
+                            ) {
+                                withAnimation(overlayAnimation) {
+                                    nav.selectRoute(at: idx)
+                                }
+                            }
+                        }
+                        .annotationTitles(.hidden)
+                    }
                 }
 
-                // Custom Google Maps-style blue dot + heading cone (no duplicate UserAnnotation)
+                // Active Navigation polyline
+                if (nav.mode == .activeNavigation || nav.mode == .arrived), let route = nav.activeRoute {
+                    MapPolyline(route.polyline)
+                        .stroke(PlaceDetailTheme.brightTeal, lineWidth: 7)
+                }
+
+                // Custom Google Maps-style blue dot + heading cone
                 if let userLoc = location.lastLocation,
                    location.locationState != .permissionDenied,
                    location.locationState != .unavailable {
@@ -71,32 +106,36 @@ struct NavigationMapView: View {
                     .annotationTitles(.hidden)
                 }
 
-                // Search / category / saved POI markers (tap opens PlaceDetailSheet)
-                ForEach(searchModel.results) { place in
-                    if placeVM.selectedPlace?.id != place.id {
-                        Annotation(place.name, coordinate: place.coordinate, anchor: .bottom) {
-                            Button {
-                                openPlaceDetail(place)
-                            } label: {
-                                ZStack {
-                                    Circle()
-                                        .fill(MapSearchTheme.accent)
-                                        .frame(width: 28, height: 28)
-                                        .overlay(Circle().strokeBorder(Color.white, lineWidth: 2))
-                                        .shadow(color: Color.black.opacity(0.3), radius: 3, x: 0, y: 2)
-                                    Image(systemName: place.category?.systemImage ?? "mappin")
-                                        .font(.system(size: 12, weight: .bold))
-                                        .foregroundStyle(.white)
+                // Search / category / saved POI markers (exploring & placeDetail only)
+                if nav.mode == .exploring || nav.mode == .placeDetail {
+                    ForEach(searchModel.results) { place in
+                        if placeVM.selectedPlace?.id != place.id {
+                            Annotation(place.name, coordinate: place.coordinate, anchor: .bottom) {
+                                Button {
+                                    openPlaceDetail(place)
+                                } label: {
+                                    ZStack {
+                                        Circle()
+                                            .fill(MapSearchTheme.accent)
+                                            .frame(width: 28, height: 28)
+                                            .overlay(Circle().strokeBorder(Color.white, lineWidth: 2))
+                                            .shadow(color: Color.black.opacity(0.3), radius: 3, x: 0, y: 2)
+                                        Image(systemName: place.category?.systemImage ?? "mappin")
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundStyle(.white)
+                                    }
                                 }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
 
-                // Single highlighted red marker for the currently selected place
-                if let selected = placeVM.selectedPlace {
-                    Annotation(selected.name, coordinate: selected.coordinate, anchor: .bottom) {
+                // Single highlighted red destination marker
+                if let dest = (nav.mode == .routePreview || nav.mode == .activeNavigation || nav.mode == .arrived)
+                    ? nav.destination
+                    : placeVM.selectedPlace {
+                    Annotation(dest.name, coordinate: dest.coordinate, anchor: .bottom) {
                         SelectedPlacePin()
                     }
                 }
@@ -109,9 +148,6 @@ struct NavigationMapView: View {
                 DragGesture(minimumDistance: 6).onChanged { _ in
                     if isFollowingUser && !suppressNextPanExit {
                         isFollowingUser = false
-                        #if DEBUG
-                        print("[CAMERA] followMode=false (user drag)")
-                        #endif
                     }
                 }
             )
@@ -124,28 +160,18 @@ struct NavigationMapView: View {
                 searchModel.currentRegion = context.region
                 currentCamera = context.camera
                 cameraHeading = context.camera.heading
-                #if DEBUG
-                print(String(
-                    format: "[CAMERA] center=(%.6f, %.6f) heading=%.1f° dist=%.0fm follow=%@",
-                    context.camera.centerCoordinate.latitude,
-                    context.camera.centerCoordinate.longitude,
-                    context.camera.heading,
-                    context.camera.distance,
-                    isFollowingUser ? "true" : "false"
-                ))
-                #endif
             }
             .ignoresSafeArea(edges: .top)
 
-            // Two right-edge floating control groups (temporarily hidden while Place Detail Sheet is open)
-            if !isSearchPresented && !isShowingDetailSheet {
+            // EXPLORING MODE UI
+            if nav.mode == .exploring && !isSearchPresented {
                 MapControlsOverlay(
-                    topOffset: isNavigating ? 78 : 114,
+                    topOffset: 114,
                     bottomOffset: 16,
                     cameraHeading: cameraHeading,
                     showTopGroup: true,
                     showBottomGroup: true,
-                    showLayers: !isNavigating,
+                    showLayers: true,
                     onTapLayers: {
                         lookAroundMessage = nil
                         isLayersPresented = true
@@ -155,10 +181,7 @@ struct NavigationMapView: View {
                     onTapRecenter: recenterOnUser
                 )
                 .transition(.opacity)
-            }
 
-            // Floating Search Bar + Quick Category Chips
-            if !isNavigating && !isSearchPresented && !(isShowingDetailSheet && placeVM.sheetDetent == .expanded) {
                 VStack(alignment: .leading, spacing: 8) {
                     FloatingSearchBar(
                         onTapSearch: { openSearch(voice: false) },
@@ -166,88 +189,91 @@ struct NavigationMapView: View {
                         onTapAvatar: { router.tab = .band }
                     )
 
-                    if !isShowingDetailSheet {
-                        QuickCategoryBar(selectedCategory: searchModel.selectedCategory) { category in
-                            searchModel.toggleCategory(
-                                category,
-                                userLocation: location.lastLocation,
-                                isFollowingUser: isFollowingUser
-                            )
-                        }
+                    QuickCategoryBar(selectedCategory: searchModel.selectedCategory) { category in
+                        searchModel.toggleCategory(
+                            category,
+                            userLocation: location.lastLocation,
+                            isFollowingUser: isFollowingUser
+                        )
+                    }
 
-                        if searchModel.showSearchThisArea {
-                            HStack {
-                                Spacer()
-                                searchThisAreaButton
-                                Spacer()
-                            }
-                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    if searchModel.showSearchThisArea {
+                        HStack {
+                            Spacer()
+                            searchThisAreaButton
+                            Spacer()
                         }
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
 
-                        if searchModel.isSearching {
-                            ProgressView()
-                                .tint(MapSearchTheme.accent)
-                                .padding(.horizontal, 18)
-                        } else if let errorMessage = searchModel.errorMessage {
-                            statusChip(errorMessage)
-                                .padding(.horizontal, 14)
-                        }
+                    if searchModel.isSearching {
+                        ProgressView()
+                            .tint(MapSearchTheme.accent)
+                            .padding(.horizontal, 18)
+                    } else if let errorMessage = searchModel.errorMessage {
+                        statusChip(errorMessage)
+                            .padding(.horizontal, 14)
+                    }
 
-                        if location.locationState == .permissionDenied {
-                            permissionBanner("Quyền vị trí đang tắt. Mở Cài đặt để hiện vị trí GPS.")
-                                .padding(.horizontal, 14)
-                        } else if location.locationState == .acquiring {
-                            statusChip("Đang xác định vị trí GPS...")
-                                .padding(.horizontal, 14)
-                        } else if location.isReducedAccuracy {
-                            permissionBanner("Vị trí chính xác đang tắt. Bật trong Cài đặt để định vị tốt hơn.")
-                                .padding(.horizontal, 14)
-                        }
+                    if location.locationState == .permissionDenied {
+                        permissionBanner("Quyền vị trí đang tắt. Mở Cài đặt để hiện vị trí GPS.")
+                            .padding(.horizontal, 14)
+                    } else if location.locationState == .acquiring {
+                        statusChip("Đang xác định vị trí GPS...")
+                            .padding(.horizontal, 14)
+                    } else if location.isReducedAccuracy {
+                        permissionBanner("Vị trí chính xác đang tắt. Bật trong Cài đặt để định vị tốt hơn.")
+                            .padding(.horizontal, 14)
                     }
                 }
                 .padding(.top, 8)
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
 
-            // Small Look Around thumbnail on map when selected place has a Look Around scene
-            if isShowingDetailSheet,
-               placeVM.sheetDetent != .expanded,
-               let scene = placeVM.lookAroundScene {
-                VStack {
-                    HStack {
-                        Button {
-                            lookAroundScene = scene
-                            isLookAroundPresented = true
-                        } label: {
-                            LookAroundPreview(initialScene: scene)
-                                .frame(width: 82, height: 58)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(Color.white.opacity(0.85), lineWidth: 1.5)
-                                )
-                                .shadow(color: Color.black.opacity(0.35), radius: 6, x: 0, y: 2)
+            // PLACE DETAIL MODE UI (Search Bar visible unless expanded; 60 FPS sheet)
+            if nav.mode == .placeDetail, let selected = placeVM.selectedPlace {
+                if placeVM.sheetDetent != .expanded && !isSearchPresented {
+                    VStack(spacing: 8) {
+                        FloatingSearchBar(
+                            onTapSearch: { openSearch(voice: false) },
+                            onTapMic: { openSearch(voice: true) },
+                            onTapAvatar: { router.tab = .band }
+                        )
+                        if let navErr = nav.routeError {
+                            statusChip(navErr)
+                                .padding(.horizontal, 14)
                         }
-                        .buttonStyle(.plain)
-                        .padding(.leading, 14)
-                        .padding(.top, 70)
+                    }
+                    .padding(.top, 8)
+                    .transition(.opacity)
+                }
+
+                if placeVM.sheetDetent != .expanded, let scene = placeVM.lookAroundScene {
+                    VStack {
+                        HStack {
+                            Button {
+                                lookAroundScene = scene
+                                isLookAroundPresented = true
+                            } label: {
+                                LookAroundPreview(initialScene: scene)
+                                    .frame(width: 82, height: 58)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(Color.white.opacity(0.85), lineWidth: 1.5)
+                                    )
+                                    .shadow(color: Color.black.opacity(0.35), radius: 6, x: 0, y: 2)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.leading, 14)
+                            .padding(.top, 70)
+                            Spacer()
+                        }
                         Spacer()
                     }
-                    Spacer()
+                    .transition(.opacity)
                 }
-                .transition(.opacity)
-            }
 
-            // Minimal active navigation header while navigating
-            if isNavigating, let destination = placeVM.selectedPlace ?? searchModel.selectedPlace {
-                activeNavigationPanel(destination: destination)
-                    .padding(.horizontal, 14)
-                    .padding(.top, 8)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            }
-
-            // Non-dimming 3-detent Place Detail Bottom Sheet
-            if isShowingDetailSheet, let selected = placeVM.selectedPlace {
                 PlaceDetailSheet(
                     viewModel: placeVM,
                     isSaved: searchModel.isSaved(selected),
@@ -255,12 +281,19 @@ struct NavigationMapView: View {
                     onToggleSave: {
                         searchModel.toggleSaved(selected)
                     },
+                    onDirections: {
+                        // Flow A: POI Detail -> Route Preview
+                        nav.enterRoutePreview(destination: selected, userLocation: location.lastLocation)
+                        fitCameraToRoutePreview()
+                    },
                     onStartNavigation: {
-                        withAnimation(overlayAnimation) {
-                            isNavigating = true
-                            router.hidesTabBar = false
-                        }
-                        focusCamera(on: selected.coordinate, distance: 800, offsetForSheet: false)
+                        // Flow B: Direct Start -> calculate route -> Active Navigation
+                        nav.startDirectNavigation(
+                            destination: selected,
+                            userLocation: location.lastLocation,
+                            band: activeBand,
+                            model: model
+                        )
                     },
                     onOpenLookAround: {
                         if let scene = placeVM.lookAroundScene {
@@ -271,6 +304,79 @@ struct NavigationMapView: View {
                     onClose: closePlaceDetail
                 )
                 .transition(.move(edge: .bottom))
+            }
+
+            // CALCULATING ROUTE (Direct Start Flow B loading state)
+            if nav.mode == .calculatingRoute {
+                ZStack {
+                    Color.black.opacity(0.25).ignoresSafeArea()
+                    HStack(spacing: 12) {
+                        ProgressView()
+                            .tint(PlaceDetailTheme.brightTeal)
+                        Text("Đang tính tuyến đường...")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(MapSearchTheme.chipText)
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 14)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(MapSearchTheme.surface)
+                            .shadow(color: MapSearchTheme.shadow, radius: 10, x: 0, y: 3)
+                    )
+                }
+                .transition(.opacity)
+            }
+
+            // ROUTE PREVIEW MODE UI (Flow A)
+            if nav.mode == .routePreview {
+                VStack(spacing: 0) {
+                    RouteEndpointPanel(
+                        originName: nav.customOrigin?.name ?? "Vị trí của bạn",
+                        destinationName: nav.destination?.name ?? "Điểm đến",
+                        onSwap: {
+                            nav.swapEndpoints(userLocation: location.lastLocation)
+                        },
+                        onBack: {
+                            withAnimation(overlayAnimation) {
+                                nav.exitRoutePreview(returnToDetail: placeVM.selectedPlace != nil)
+                            }
+                        }
+                    )
+                    .padding(.top, 8)
+
+                    Spacer()
+
+                    RoutePreviewSheet(
+                        coordinator: nav,
+                        userLocation: location.lastLocation,
+                        onStart: {
+                            isFollowingUser = true
+                            nav.startNavigationFromPreview(band: activeBand, model: model)
+                            if let loc = location.lastLocation {
+                                moveCameraToUser(loc, distance: 700)
+                            }
+                        },
+                        onClose: {
+                            withAnimation(overlayAnimation) {
+                                nav.exitRoutePreview(returnToDetail: placeVM.selectedPlace != nil)
+                            }
+                        }
+                    )
+                }
+                .ignoresSafeArea(edges: .bottom)
+                .transition(.opacity)
+            }
+
+            // ACTIVE NAVIGATION / ARRIVED MODE UI (Unified for Flow A & Flow B)
+            if nav.mode == .activeNavigation || nav.mode == .arrived {
+                ActiveNavigationView(coordinator: nav) {
+                    withAnimation(overlayAnimation) {
+                        nav.stopNavigation()
+                        closePlaceDetail()
+                    }
+                }
+                .transition(.opacity)
             }
 
             // Full-screen search overlay
@@ -293,16 +399,28 @@ struct NavigationMapView: View {
                 .transition(.opacity)
             }
         }
+        .animation(overlayAnimation, value: nav.mode)
         .animation(overlayAnimation, value: isSearchPresented)
-        .animation(overlayAnimation, value: isNavigating)
-        .animation(overlayAnimation, value: placeVM.selectedPlace)
         .animation(overlayAnimation, value: searchModel.showSearchThisArea)
+        .onChange(of: nav.mode) { _, newMode in
+            router.hidesTabBar = (newMode != .exploring)
+            if newMode == .activeNavigation, let loc = location.lastLocation {
+                isFollowingUser = true
+                moveCameraToUser(loc, distance: 700)
+            }
+        }
+        .onChange(of: nav.routeOptions.count) { _, _ in
+            if nav.mode == .routePreview {
+                fitCameraToRoutePreview()
+            }
+        }
         .onChange(of: selectedMapFeature) { _, feature in
-            guard let feature else { return }
+            guard let feature, nav.mode == .exploring || nav.mode == .placeDetail else { return }
             isFollowingUser = false
             searchModel.selectedPlace = nil
             placeVM.select(mapFeature: feature, userLocation: location.lastLocation)
-            router.hidesTabBar = true
+            nav.mode = .placeDetail
+            nav.routeError = nil
             focusCamera(on: feature.coordinate, distance: 1100, offsetForSheet: true)
         }
         .sheet(isPresented: $isLayersPresented) {
@@ -329,12 +447,12 @@ struct NavigationMapView: View {
                     let result = MapPlaceResult(stored: place)
                     searchModel.selectStoredPlace(place)
                     placeVM.select(place: result)
-                    isFollowingUser = false
-                    withAnimation(overlayAnimation) {
-                        isNavigating = true
-                        router.hidesTabBar = false
-                    }
-                    focusCamera(on: result.coordinate, distance: 800, offsetForSheet: false)
+                    nav.startDirectNavigation(
+                        destination: result,
+                        userLocation: location.lastLocation,
+                        band: activeBand,
+                        model: model
+                    )
                 },
                 onClose: { isSavedPlacesPresented = false }
             )
@@ -342,10 +460,15 @@ struct NavigationMapView: View {
         .lookAroundViewer(isPresented: $isLookAroundPresented, initialScene: lookAroundScene)
         .onChange(of: location.lastLocation) { _, newLocation in
             guard let newLocation else { return }
-            if !hasCenteredOnUserOnce {
+            if nav.mode == .activeNavigation {
+                nav.updateProgress(with: newLocation, band: activeBand, model: model)
+                if isFollowingUser {
+                    moveCameraToUser(newLocation, distance: 650)
+                }
+            } else if !hasCenteredOnUserOnce {
                 hasCenteredOnUserOnce = true
                 moveCameraToUser(newLocation, distance: Self.defaultFollowDistance)
-            } else if isFollowingUser && !isShowingDetailSheet {
+            } else if isFollowingUser && nav.mode == .exploring {
                 moveCameraToUser(newLocation, distance: currentCamera?.distance ?? Self.defaultFollowDistance)
             }
         }
@@ -380,47 +503,6 @@ struct NavigationMapView: View {
             )
         }
         .buttonStyle(.plain)
-    }
-
-    private func activeNavigationPanel(destination: MapPlaceResult) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: "arrow.triangle.turn.up.right.circle.fill")
-                .font(.system(size: 26))
-                .foregroundStyle(PlaceDetailTheme.brightTeal)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Đang điều hướng")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(MapSearchTheme.secondaryText)
-                Text(destination.name)
-                    .font(.system(size: 15.5, weight: .semibold))
-                    .foregroundStyle(MapSearchTheme.chipText)
-                    .lineLimit(1)
-            }
-            Spacer()
-            Button {
-                withAnimation(overlayAnimation) {
-                    isNavigating = false
-                    if placeVM.isPresented {
-                        router.hidesTabBar = true
-                    }
-                }
-            } label: {
-                Text("Dừng")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .frame(height: 34)
-                    .background(Capsule(style: .continuous).fill(Color.red.opacity(0.85)))
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(MapSearchTheme.surface)
-                .shadow(color: MapSearchTheme.shadow, radius: 10, x: 0, y: 3)
-        )
     }
 
     private func statusChip(_ text: String) -> some View {
@@ -483,8 +565,9 @@ struct NavigationMapView: View {
         selectedMapFeature = nil
         searchModel.selectedPlace = place
         placeVM.select(place: place)
+        nav.routeError = nil
         withAnimation(overlayAnimation) {
-            router.hidesTabBar = true
+            nav.mode = .placeDetail
         }
         focusCamera(on: place.coordinate, distance: 1100, offsetForSheet: true)
     }
@@ -494,13 +577,29 @@ struct NavigationMapView: View {
             selectedMapFeature = nil
             searchModel.selectedPlace = nil
             placeVM.clear()
-            router.hidesTabBar = false
+            nav.routeError = nil
+            nav.mode = .exploring
+        }
+    }
+
+    private func fitCameraToRoutePreview() {
+        guard let route = nav.selectedRoute else { return }
+        suppressNextPanExit = true
+        let rect = route.polyline.boundingMapRect
+        // Pad rect vertically to leave room for the endpoint panel and bottom sheet
+        let padded = MKMapRect(
+            x: rect.minX - rect.size.width * 0.25,
+            y: rect.minY - rect.size.height * 0.35,
+            width: max(rect.size.width * 1.5, 800),
+            height: max(rect.size.height * 2.1, 1000)
+        )
+        withAnimation(overlayAnimation) {
+            position = .rect(padded)
         }
     }
 
     private func focusCamera(on coordinate: CLLocationCoordinate2D, distance: CLLocationDistance, offsetForSheet: Bool) {
         suppressNextPanExit = true
-        // Slightly shift center south so the pin stays visible above the Medium Bottom Sheet
         let adjustedLat = offsetForSheet ? coordinate.latitude - 0.0018 : coordinate.latitude
         let camera = MapCamera(
             centerCoordinate: CLLocationCoordinate2D(latitude: adjustedLat, longitude: coordinate.longitude),
@@ -533,9 +632,6 @@ struct NavigationMapView: View {
         }
         isFollowingUser = true
         moveCameraToUser(userLocation, distance: Self.defaultFollowDistance)
-        #if DEBUG
-        print("[CAMERA] followMode=true (recenter)")
-        #endif
     }
 
     private func resetCompassHeading() {
