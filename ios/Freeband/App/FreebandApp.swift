@@ -54,20 +54,7 @@ struct RootView: View {
             if (onboarded || session.isDemo) && !showsOnboarding {
                 VStack(spacing: 0) {
                     if session.isDemo { DemoBanner() }
-                    TabView(selection: $router.tab) {
-                        TodayView()
-                            .tabItem { Label("Today", systemImage: "circle.dashed") }
-                            .tag(AppTab.today)
-                        SleepView()
-                            .tabItem { Label("Sleep", systemImage: "moon") }
-                            .tag(AppTab.sleep)
-                        TrendsView()
-                            .tabItem { Label("Trends", systemImage: "chart.xyaxis.line") }
-                            .tag(AppTab.trends)
-                        BandView()
-                            .tabItem { Label("Band", systemImage: "rectangle.portrait") }
-                            .tag(AppTab.band)
-                    }
+                    BandView()
                 }
                 .sheet(isPresented: $router.showsLive) {
                     if let band { LiveSheet(band: band) }
@@ -128,18 +115,17 @@ struct RootView: View {
     private func applyDebugScreen() {
         #if DEBUG
         guard let screen = DebugScreen.current else { return }
-        let today = DayKey.current(model.today).index + DebugScreen.dayOffset
         switch screen {
-        case .today: router.tab = .today
-        case .sleep: router.tab = .sleep
-        case .trends: router.tab = .trends
-        case .band: router.tab = .band
-        case .scoreRecovery: router.tab = .today; router.todayPath = [.score(.recovery, day: today)]
-        case .scoreSleep: router.tab = .today; router.todayPath = [.score(.sleep, day: today)]
-        case .scoreStrain: router.tab = .today; router.todayPath = [.score(.strain, day: today)]
-        case .settings: router.tab = .band; router.bandPath = [.settings]
-        case .onboarding: showsOnboarding = true
-        case .live: router.tab = .today; router.showsLive = true
+        case .today, .sleep, .trends, .band, .scoreRecovery, .scoreSleep, .scoreStrain:
+            router.tab = .band
+        case .settings:
+            router.tab = .band
+            router.bandPath = [.settings]
+        case .onboarding:
+            showsOnboarding = true
+        case .live:
+            router.tab = .band
+            router.showsLive = true
         }
         #endif
     }

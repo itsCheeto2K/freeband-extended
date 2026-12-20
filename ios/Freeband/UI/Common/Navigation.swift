@@ -28,7 +28,7 @@ enum Route: Hashable {
 /// Tab selection, each tab's path and the app-wide sheets.
 @MainActor
 final class AppRouter: ObservableObject {
-    @Published var tab: AppTab = .today
+    @Published var tab: AppTab = .band
     @Published var todayPath: [Route] = []
     @Published var sleepPath: [Route] = []
     @Published var trendsPath: [Route] = []
