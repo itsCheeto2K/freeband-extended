@@ -101,6 +101,7 @@ struct SavedPlacesSheet: View {
         .background(MapLayersTheme.sheetBackground.ignoresSafeArea())
         .presentationDetents([.fraction(0.62), .large])
         .presentationDragIndicator(.visible)
+        .presentationCornerRadius(24)
         .presentationBackground(MapLayersTheme.sheetBackground)
         .sheet(item: $editingPlace) { place in
             EditSavedPlaceSheet(place: place) { newName, newLabel in

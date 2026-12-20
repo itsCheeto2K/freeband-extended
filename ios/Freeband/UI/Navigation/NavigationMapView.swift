@@ -26,6 +26,8 @@ struct NavigationMapView: View {
     @State private var isSavedPlacesPresented = false
     @State private var currentCamera: MapCamera?
     @State private var cameraHeading: Double = 0
+    @State private var mapViewportSize: CGSize = CGSize(width: 414, height: 896)
+    @State private var mapSafeAreaInsets: EdgeInsets = EdgeInsets(top: 48, leading: 0, bottom: 34, trailing: 0)
     @State private var isFollowingUser = true
     @State private var hasCenteredOnUserOnce = false
     @State private var suppressNextPanExit = false
@@ -159,6 +161,19 @@ struct NavigationMapView: View {
                 cameraHeading = context.camera.heading
                 location.headingManager.setCameraHeading(context.camera.heading)
             }
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear {
+                            mapViewportSize = geo.size
+                            mapSafeAreaInsets = geo.safeAreaInsets
+                        }
+                        .onChange(of: geo.size) { _, newSize in
+                            mapViewportSize = newSize
+                            mapSafeAreaInsets = geo.safeAreaInsets
+                        }
+                }
+            )
             .ignoresSafeArea(edges: .top)
 
             // EXPLORING MODE UI
@@ -295,7 +310,7 @@ struct NavigationMapView: View {
                 .transition(.opacity)
             }
 
-            // ROUTE PREVIEW MODE UI (Flow A)
+            // ROUTE PREVIEW MODE UI (Flow A — sheet itself is native .sheet below)
             if nav.mode == .routePreview {
                 VStack(spacing: 0) {
                     RouteEndpointPanel(
@@ -311,27 +326,8 @@ struct NavigationMapView: View {
                         }
                     )
                     .padding(.top, 8)
-
                     Spacer()
-
-                    RoutePreviewSheet(
-                        coordinator: nav,
-                        userLocation: location.lastLocation,
-                        onStart: {
-                            isFollowingUser = true
-                            nav.startNavigationFromPreview(band: activeBand, model: model)
-                            if let loc = location.lastLocation {
-                                moveCameraToUser(loc, distance: 700)
-                            }
-                        },
-                        onClose: {
-                            withAnimation(overlayAnimation) {
-                                nav.exitRoutePreview(returnToDetail: placeVM.selectedPlace != nil)
-                            }
-                        }
-                    )
                 }
-                .ignoresSafeArea(edges: .bottom)
                 .transition(.opacity)
             }
 
@@ -382,6 +378,14 @@ struct NavigationMapView: View {
                 fitCameraToRoutePreview()
             }
         }
+        .onChange(of: placeVM.sheetDetent) { _, newDetent in
+            // Only reposition after the native sheet finishes snapping (never during drag, never when expanded)
+            guard nav.mode == .placeDetail,
+                  newDetent != .expanded,
+                  let selected = placeVM.selectedPlace else { return }
+            let distance = currentCamera?.distance ?? 1100
+            focusCamera(on: selected.coordinate, distance: distance, detent: newDetent)
+        }
         .onChange(of: selectedMapFeature) { _, feature in
             guard let feature, nav.mode == .exploring || nav.mode == .placeDetail else { return }
             isFollowingUser = false
@@ -389,7 +393,7 @@ struct NavigationMapView: View {
             placeVM.select(mapFeature: feature, userLocation: location.lastLocation)
             nav.mode = .placeDetail
             nav.routeError = nil
-            focusCamera(on: feature.coordinate, distance: 1100, offsetForSheet: true)
+            focusCamera(on: feature.coordinate, distance: 1100, detent: .medium)
         }
         .sheet(
             isPresented: Binding(
@@ -432,6 +436,35 @@ struct NavigationMapView: View {
                     onClose: closePlaceDetail
                 )
             }
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { nav.mode == .routePreview },
+                set: { presented in
+                    if !presented && nav.mode == .routePreview {
+                        withAnimation(overlayAnimation) {
+                            nav.exitRoutePreview(returnToDetail: placeVM.selectedPlace != nil)
+                        }
+                    }
+                }
+            )
+        ) {
+            RoutePreviewSheet(
+                coordinator: nav,
+                userLocation: location.lastLocation,
+                onStart: {
+                    isFollowingUser = true
+                    nav.startNavigationFromPreview(band: activeBand, model: model)
+                    if let loc = location.lastLocation {
+                        moveCameraToUser(loc, distance: 700)
+                    }
+                },
+                onClose: {
+                    withAnimation(overlayAnimation) {
+                        nav.exitRoutePreview(returnToDetail: placeVM.selectedPlace != nil)
+                    }
+                }
+            )
         }
         .sheet(isPresented: $isLayersPresented) {
             MapLayersSheet(
@@ -582,7 +615,7 @@ struct NavigationMapView: View {
         withAnimation(overlayAnimation) {
             nav.mode = .placeDetail
         }
-        focusCamera(on: place.coordinate, distance: 1100, offsetForSheet: true)
+        focusCamera(on: place.coordinate, distance: 1100, detent: .medium)
     }
 
     private func closePlaceDetail() {
@@ -622,14 +655,50 @@ struct NavigationMapView: View {
         }
     }
 
-    private func focusCamera(on coordinate: CLLocationCoordinate2D, distance: CLLocationDistance, offsetForSheet: Bool) {
+    /// Screen-space + heading-aware camera centering so the selected POI marker sits
+    /// dead-center in the visible map band between the Search Bar and POI Detail Sheet.
+    private func focusCamera(on coordinate: CLLocationCoordinate2D, distance: CLLocationDistance, detent: PlaceSheetDetent?) {
         suppressNextPanExit = true
-        let adjustedLat = offsetForSheet ? coordinate.latitude - 0.0018 : coordinate.latitude
+        let heading = currentCamera?.heading ?? 0
+        let pitch = currentCamera?.pitch ?? 0
+
+        let centerCoordinate: CLLocationCoordinate2D
+        if let detent, detent != .expanded {
+            let screenHeight = max(mapViewportSize.height, 600)
+            // Top obstruction: safe area + search bar padding (8) + search bar height (50) + breathing gap (8)
+            let visibleTop = max(mapSafeAreaInsets.top, 48) + 66
+            // Bottom obstruction: native sheet fraction height from bottom of screen
+            let visibleBottom = screenHeight * (1.0 - detent.heightFraction())
+            let visibleCenterY = (visibleTop + visibleBottom) / 2.0
+            // Shift camera center DOWN on screen so the POI marker lands UP at visibleCenterY
+            let screenShiftDownPoints = (screenHeight / 2.0) - visibleCenterY
+
+            // Convert screen points to meters using MapKit's ~30° vertical FOV at current camera distance
+            let verticalFOV = 30.0 * .pi / 180.0
+            let visibleMetersHeight = 2.0 * distance * tan(verticalFOV / 2.0)
+            let metersPerPoint = visibleMetersHeight / screenHeight
+            let shiftMeters = screenShiftDownPoints * metersPerPoint
+
+            // Rotate screen-down vector by camera heading so centering stays accurate when map is rotated
+            let headingRad = heading * .pi / 180.0
+            let northMeters = -shiftMeters * cos(headingRad)
+            let eastMeters = -shiftMeters * sin(headingRad)
+            let dLat = northMeters / 111_320.0
+            let dLon = eastMeters / (111_320.0 * max(cos(coordinate.latitude * .pi / 180.0), 0.1))
+
+            centerCoordinate = CLLocationCoordinate2D(
+                latitude: coordinate.latitude + dLat,
+                longitude: coordinate.longitude + dLon
+            )
+        } else {
+            centerCoordinate = coordinate
+        }
+
         let camera = MapCamera(
-            centerCoordinate: CLLocationCoordinate2D(latitude: adjustedLat, longitude: coordinate.longitude),
+            centerCoordinate: centerCoordinate,
             distance: distance,
-            heading: currentCamera?.heading ?? 0,
-            pitch: currentCamera?.pitch ?? 0
+            heading: heading,
+            pitch: pitch
         )
         withAnimation(overlayAnimation) {
             position = .camera(camera)

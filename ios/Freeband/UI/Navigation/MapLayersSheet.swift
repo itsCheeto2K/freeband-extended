@@ -157,6 +157,7 @@ struct MapLayersSheet: View {
         .background(MapLayersTheme.sheetBackground.ignoresSafeArea())
         .presentationDetents([.fraction(0.56), .medium])
         .presentationDragIndicator(.visible)
+        .presentationCornerRadius(24)
         .presentationBackground(MapLayersTheme.sheetBackground)
     }
 }

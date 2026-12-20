@@ -2,25 +2,19 @@ import CoreLocation
 import MapKit
 import SwiftUI
 
-/// Non-dimming bottom sheet (`#141414` Dark Mode) for Route Preview.
+/// Native iOS 17 `UISheetPresentationController`-backed Route Preview Bottom Sheet.
+/// Uses `.presentationDetents` + `.presentationBackgroundInteraction` so dragging is
+/// hardware-accelerated at 60 FPS with zero map dimming and full map interaction behind it.
 struct RoutePreviewSheet: View {
     @ObservedObject var coordinator: NavigationCoordinator
     let userLocation: CLLocation?
     let onStart: () -> Void
     let onClose: () -> Void
 
+    @State private var presentationDetent: PresentationDetent = .fraction(0.37)
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Grab handle
-            HStack {
-                Spacer()
-                Capsule()
-                    .fill(PlaceDetailTheme.grabIndicator)
-                    .frame(width: 40, height: 4)
-                Spacer()
-            }
-            .padding(.top, 9)
-
             // Header
             HStack {
                 Text(coordinator.transportMode.title)
@@ -38,6 +32,7 @@ struct RoutePreviewSheet: View {
                 .accessibilityLabel(Text("Đóng xem trước tuyến đường"))
             }
             .padding(.horizontal, 16)
+            .padding(.top, 20)
 
             // Transport mode selector
             TransportModeSelector(
@@ -91,19 +86,14 @@ struct RoutePreviewSheet: View {
                 onToggleSaveTrip: { coordinator.toggleSaveCurrentTrip() }
             )
             .padding(.horizontal, 16)
-            .padding(.bottom, 22)
+
+            Spacer(minLength: 8)
         }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(
-            UnevenRoundedRectangle(
-                topLeadingRadius: 24,
-                bottomLeadingRadius: 0,
-                bottomTrailingRadius: 0,
-                topTrailingRadius: 24,
-                style: .continuous
-            )
-            .fill(PlaceDetailTheme.sheetBackground)
-            .shadow(color: Color.black.opacity(0.35), radius: 14, x: 0, y: -4)
-        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .presentationDetents([.fraction(0.37), .medium], selection: $presentationDetent)
+        .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        .presentationDragIndicator(.visible)
+        .presentationCornerRadius(24)
+        .presentationBackground(PlaceDetailTheme.sheetBackground)
     }
 }

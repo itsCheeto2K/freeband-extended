@@ -89,3 +89,12 @@ Other things that cost time once:
   - Building in Xcode rewrites `ios/Freeband/Resources/Localizable.xcstrings` and `AppShortcuts.xcstrings` (strings marked stale, translations flipped to `needs_review`). Restore them with `git checkout --` unless the change is a deliberate string edit.
   - `ios/project.yml` carries the maintainer's `DEVELOPMENT_TEAM` and `PRODUCT_BUNDLE_IDENTIFIER`. A fork's own signing values stay local and are never committed.
 - **Commit messages** follow the existing style: a short subject in plain words, then why the change was made and what was checked.
+
+## Navigation UI conventions (iOS 17+ / iPhone 11)
+
+- Target **iPhone 11 portrait** dimensions: `414 × 896 pt` (`828 × 1792 px @2x`), top safe area `48 pt`, bottom safe area `34 pt`.
+- Always prefer **native iOS 17 SwiftUI / UIKit components** for sheets and interactions:
+  - Use `.sheet` with `.presentationDetents`, `.presentationBackgroundInteraction`, `.presentationCornerRadius`, `.presentationDragIndicator`, and `.presentationBackground` instead of custom `GeometryReader` + `DragGesture` bottom sheets.
+  - Keep map screens non-dimming behind interactive sheets so panning/zooming stays responsive.
+- Isolate high-frequency sensor and camera updates from SwiftUI `body` rebuilds (e.g., `HeadingConeUIView` uses a pre-rendered `UIImage` + `CADisplayLink` + `CALayer.transform`, and `.onMapCameraChange(frequency: .continuous)` does not mutate `@State` on `NavigationMapView`).
+- Never push to GitHub without explicit user approval first.
