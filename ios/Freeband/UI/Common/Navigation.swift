@@ -2,7 +2,7 @@ import SwiftData
 import SwiftUI
 
 enum AppTab: String, Hashable, CaseIterable {
-    case today, sleep, trends, band
+    case navigation, today, sleep, trends, band
 }
 
 /// Every pushed screen. Days travel as `DayKey.index` so routes stay plain values.
@@ -28,7 +28,8 @@ enum Route: Hashable {
 /// Tab selection, each tab's path and the app-wide sheets.
 @MainActor
 final class AppRouter: ObservableObject {
-    @Published var tab: AppTab = .band
+    @Published var tab: AppTab = .navigation
+    @Published var navigationPath: [Route] = []
     @Published var todayPath: [Route] = []
     @Published var sleepPath: [Route] = []
     @Published var trendsPath: [Route] = []
@@ -44,6 +45,7 @@ final class AppRouter: ObservableObject {
 
     func path(_ tab: AppTab) -> Binding<[Route]> {
         switch tab {
+        case .navigation: Binding(get: { self.navigationPath }, set: { self.navigationPath = $0 })
         case .today: Binding(get: { self.todayPath }, set: { self.todayPath = $0 })
         case .sleep: Binding(get: { self.sleepPath }, set: { self.sleepPath = $0 })
         case .trends: Binding(get: { self.trendsPath }, set: { self.trendsPath = $0 })

@@ -54,7 +54,14 @@ struct RootView: View {
             if (onboarded || session.isDemo) && !showsOnboarding {
                 VStack(spacing: 0) {
                     if session.isDemo { DemoBanner() }
-                    BandView()
+                    TabView(selection: $router.tab) {
+                        NavigationMapView()
+                            .tabItem { Label("Navigation", systemImage: "map") }
+                            .tag(AppTab.navigation)
+                        BandView()
+                            .tabItem { Label("Band", systemImage: "rectangle.portrait") }
+                            .tag(AppTab.band)
+                    }
                 }
                 .sheet(isPresented: $router.showsLive) {
                     if let band { LiveSheet(band: band) }
