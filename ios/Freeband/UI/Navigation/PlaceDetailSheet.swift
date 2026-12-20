@@ -208,13 +208,20 @@ struct PlaceDetailSheet: View {
     private func snapDetent(projectedOffset: CGFloat, totalHeight: CGFloat, sheetHeight: CGFloat) {
         let projectedVisible = sheetHeight - projectedOffset
         let fraction = projectedVisible / max(totalHeight, 1)
+        let target: PlaceSheetDetent
         if fraction < 0.34 {
-            viewModel.sheetDetent = .collapsed
+            target = .collapsed
         } else if fraction < 0.70 {
-            viewModel.sheetDetent = .medium
+            target = .medium
         } else {
-            viewModel.sheetDetent = .expanded
+            target = .expanded
         }
+        #if DEBUG
+        if viewModel.sheetDetent != target {
+            print("[SHEET] detent \(viewModel.sheetDetent) -> \(target)")
+        }
+        #endif
+        viewModel.sheetDetent = target
     }
 
     private func copyToClipboard(_ text: String, message: String) {

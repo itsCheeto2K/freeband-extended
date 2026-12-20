@@ -98,8 +98,7 @@ struct NavigationMapView: View {
                     Annotation("", coordinate: userLoc.coordinate, anchor: .center) {
                         UserLocationMarker(
                             locationState: location.locationState,
-                            deviceHeading: location.smoothedHeading,
-                            headingAccuracy: location.headingAccuracy,
+                            headingManager: location.headingManager,
                             cameraHeading: cameraHeading
                         )
                     }
@@ -404,6 +403,7 @@ struct NavigationMapView: View {
         .animation(overlayAnimation, value: searchModel.showSearchThisArea)
         .onChange(of: nav.mode) { _, newMode in
             router.hidesTabBar = (newMode != .exploring)
+            location.isActiveNavigation = (newMode == .activeNavigation)
             if newMode == .activeNavigation, let loc = location.lastLocation {
                 isFollowingUser = true
                 moveCameraToUser(loc, distance: 700)
@@ -473,6 +473,9 @@ struct NavigationMapView: View {
             }
         }
         .onAppear {
+            #if DEBUG
+            print("[MAP] NavigationMapView.onAppear (single Map instance)")
+            #endif
             location.start()
         }
         .onDisappear {

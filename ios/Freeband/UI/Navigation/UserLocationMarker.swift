@@ -3,13 +3,11 @@ import SwiftUI
 
 /// Google Maps-inspired user location marker:
 /// - Solid blue dot (#4285F4) with white border and soft shadow (gray when stale)
-/// - Translucent radial-gradient heading cone pointing in the device's real-world heading,
-///   compensated for the current map camera heading.
-/// (The meter-accurate GPS accuracy circle is drawn separately with MapKit `MapCircle`.)
+/// - Isolated `UserHeadingConeView` leaf observing `NavigationHeadingManager` directly so
+///   compass ticks NEVER re-render the Blue Dot, MapView, or Place Detail Sheet.
 struct UserLocationMarker: View {
     var locationState: UserLocationState
-    var deviceHeading: Double?
-    var headingAccuracy: CLLocationDirection
+    var headingManager: NavigationHeadingManager
     var cameraHeading: Double
 
     private var dotColor: Color {
@@ -23,41 +21,16 @@ struct UserLocationMarker: View {
         }
     }
 
-    private var showHeadingCone: Bool {
-        guard locationState == .active || locationState == .lowAccuracy else { return false }
-        return deviceHeading != nil && headingAccuracy >= 0
-    }
-
-    /// Cone spread angle widens as heading accuracy worsens, clamped between 30° and 110°.
-    private var coneSpreadDegrees: Double {
-        guard headingAccuracy >= 0 else { return 55 }
-        return min(max(headingAccuracy * 2.2, 34), 110)
-    }
-
     var body: some View {
         ZStack {
-            if showHeadingCone, let heading = deviceHeading {
-                HeadingConeShape(spreadDegrees: coneSpreadDegrees)
-                    .fill(
-                        RadialGradient(
-                            gradient: Gradient(colors: [
-                                Color(hex: 0x2563EB).opacity(0.65),
-                                Color(hex: 0x4285F4).opacity(0.28),
-                                Color(hex: 0x4285F4).opacity(0.02)
-                            ]),
-                            center: .center,
-                            startRadius: 6,
-                            endRadius: 52
-                        )
-                    )
-                    .frame(width: 104, height: 104)
-                    // Compensate for map camera rotation so the cone always points to true world direction.
-                    .rotationEffect(.degrees(heading - cameraHeading))
-                    .animation(.easeOut(duration: 0.14), value: heading - cameraHeading)
-                    .allowsHitTesting(false)
+            if locationState == .active || locationState == .lowAccuracy {
+                UserHeadingConeView(
+                    headingManager: headingManager,
+                    cameraHeading: cameraHeading
+                )
             }
 
-            // Blue location dot (20pt total with 2.5pt white border)
+            // Blue location dot (20pt total with 2.5pt white border) — never rebuilt on heading ticks
             Circle()
                 .fill(dotColor)
                 .frame(width: 20, height: 20)
@@ -84,6 +57,52 @@ struct UserLocationMarker: View {
     }
 }
 
+/// Leaf view that observes heading updates independently and renders a continuous unwrapped
+/// relative angle (`deviceHeading - cameraHeading`) with zero double-smoothing and zero 360° spins.
+private struct UserHeadingConeView: View {
+    @ObservedObject var headingManager: NavigationHeadingManager
+    var cameraHeading: Double
+
+    /// Cone spread angle widens as heading accuracy worsens, clamped between 34° and 110°.
+    private var coneSpreadDegrees: Double {
+        let acc = headingManager.headingAccuracy
+        guard acc >= 0 else { return 55 }
+        return min(max(acc * 2.2, 34), 110)
+    }
+
+    /// Shortest-angle unwrapped relative heading compensated for camera rotation.
+    /// No implicit SwiftUI `.animation` here because `NavigationHeadingManager` already applies
+    /// continuous time-based exponential smoothing (avoiding double smoothing & wrap-around spins).
+    private var relativeHeading: Double? {
+        guard let deviceHeading = headingManager.unwrappedHeading,
+              headingManager.headingAccuracy >= 0 else {
+            return nil
+        }
+        return shortestAngleDelta(from: cameraHeading, to: deviceHeading)
+    }
+
+    var body: some View {
+        if let angle = relativeHeading {
+            HeadingConeShape(spreadDegrees: coneSpreadDegrees)
+                .fill(
+                    RadialGradient(
+                        gradient: Gradient(colors: [
+                            Color(hex: 0x2563EB).opacity(0.65),
+                            Color(hex: 0x4285F4).opacity(0.28),
+                            Color(hex: 0x4285F4).opacity(0.02)
+                        ]),
+                        center: .center,
+                        startRadius: 6,
+                        endRadius: 52
+                    )
+                )
+                .frame(width: 104, height: 104)
+                .rotationEffect(.degrees(angle))
+                .allowsHitTesting(false)
+        }
+    }
+}
+
 /// Circular sector pointing straight up (North = 0° before rotation).
 private struct HeadingConeShape: Shape {
     var spreadDegrees: Double
@@ -92,7 +111,6 @@ private struct HeadingConeShape: Shape {
         let center = CGPoint(x: rect.midX, y: rect.midY)
         let radius = min(rect.width, rect.height) / 2
         let half = spreadDegrees / 2
-        // SwiftUI angle 0° is East (3 o'clock), so North is -90°.
         let startAngle = Angle.degrees(-90 - half)
         let endAngle = Angle.degrees(-90 + half)
 
