@@ -43,11 +43,16 @@ final class NavigationHeadingManager {
 
     /// Direct UIKit callback so `HeadingConeUIView` wakes its `CADisplayLink` with zero SwiftUI invalidation.
     var onStateChanged: ((_ targetHeading: Double?, _ cameraHeading: Double, _ accuracy: CLLocationDirection) -> Void)?
+    /// Optional lightweight callback for `MapCompassButton` real-time rotation without parent rebuilds.
+    var onCameraHeadingChanged: ((_ cameraHeading: Double) -> Void)?
 
     // Responsive tuning parameters for 60Hz CADisplayLink interpolation
     static let deadbandDegrees: Double = 1.5
     static let maxAcceptableAccuracy: CLLocationDirection = 35
+    static let gpsCourseEnterSpeed: CLLocationSpeed = 2.0 // m/s (~7.2 km/h)
+    static let gpsCourseExitSpeed: CLLocationSpeed = 1.0  // m/s (~3.6 km/h)
 
+    private var usingGPSCourse = false
     private var lastDebugLogTimestamp: TimeInterval = 0
     private var sensorUpdateCount: Int = 0
     private var sensorWindowStart: TimeInterval = ProcessInfo.processInfo.systemUptime
@@ -56,6 +61,7 @@ final class NavigationHeadingManager {
         guard abs(shortestAngleDelta(from: cameraHeading, to: heading)) > 0.1 else { return }
         cameraHeading = heading
         onStateChanged?(targetHeading, cameraHeading, headingAccuracy)
+        onCameraHeadingChanged?(cameraHeading)
     }
 
     func updateDeviceHeading(_ newHeading: CLHeading) {
@@ -74,15 +80,28 @@ final class NavigationHeadingManager {
     }
 
     func updateGPSCourse(_ location: CLLocation, isActiveNavigation: Bool) {
-        guard isActiveNavigation,
-              location.speed >= 1.8,
-              location.course >= 0,
-              location.courseAccuracy >= 0,
-              location.courseAccuracy <= Self.maxAcceptableAccuracy else {
+        guard isActiveNavigation else {
+            usingGPSCourse = false
             return
+        }
+        let hasValidCourse = location.course >= 0 &&
+            location.courseAccuracy >= 0 &&
+            location.courseAccuracy <= Self.maxAcceptableAccuracy
+
+        // Hysteresis prevents rapid flipping between GPS course and device heading
+        if usingGPSCourse {
+            if !hasValidCourse || location.speed < Self.gpsCourseExitSpeed {
+                usingGPSCourse = false
+                return
+            }
+        } else {
+            guard hasValidCourse, location.speed >= Self.gpsCourseEnterSpeed else { return }
+            usingGPSCourse = true
         }
         ingest(raw: location.course, accuracy: location.courseAccuracy, newSource: .gpsCourse)
     }
+
+    var prefersGPSCourse: Bool { usingGPSCourse }
 
     func clear() {
         rawHeading = nil
@@ -269,11 +288,7 @@ final class NavigationLocationManager: NSObject, ObservableObject, CLLocationMan
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
         Task { @MainActor in
-            if self.isActiveNavigation,
-               let loc = self.lastLocation,
-               loc.speed >= 1.8,
-               loc.courseAccuracy >= 0,
-               loc.courseAccuracy <= 30 {
+            if self.isActiveNavigation && self.headingManager.prefersGPSCourse {
                 return
             }
             self.headingManager.updateDeviceHeading(newHeading)

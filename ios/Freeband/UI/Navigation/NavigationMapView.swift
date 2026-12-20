@@ -21,6 +21,7 @@ struct NavigationMapView: View {
     @State private var position: MapCameraPosition = .automatic
     @State private var selectedMapFeature: MapFeature?
     @State private var isSearchPresented = false
+    @State private var isSearchCoverPresented = false
     @State private var searchFromVoice = false
     @State private var isLayersPresented = false
     @State private var isSavedPlacesPresented = false
@@ -341,29 +342,8 @@ struct NavigationMapView: View {
                 }
                 .transition(.opacity)
             }
-
-            // Full-screen search overlay
-            if isSearchPresented {
-                SearchOverlay(
-                    searchModel: searchModel,
-                    focusOnVoice: searchFromVoice,
-                    onClose: {
-                        withAnimation(overlayAnimation) {
-                            isSearchPresented = false
-                            searchFromVoice = false
-                        }
-                    },
-                    onSelectResult: { place in
-                        if let place {
-                            openPlaceDetail(place)
-                        }
-                    }
-                )
-                .transition(.opacity)
-            }
         }
         .animation(overlayAnimation, value: nav.mode)
-        .animation(overlayAnimation, value: isSearchPresented)
         .animation(overlayAnimation, value: searchModel.showSearchThisArea)
         .onChange(of: nav.mode) { _, newMode in
             router.hidesTabBar = (newMode != .exploring)
@@ -397,9 +377,10 @@ struct NavigationMapView: View {
         }
         .sheet(
             isPresented: Binding(
-                get: { nav.mode == .placeDetail && placeVM.selectedPlace != nil },
+                get: { nav.mode == .placeDetail && placeVM.selectedPlace != nil && !isSearchPresented },
                 set: { presented in
-                    if !presented && nav.mode == .placeDetail {
+                    // Only clear the POI when the user dismisses the sheet — never when temporarily hidden for Search (BUG-001)
+                    if !presented && nav.mode == .placeDetail && !isSearchPresented {
                         closePlaceDetail()
                     }
                 }
@@ -463,6 +444,28 @@ struct NavigationMapView: View {
                     withAnimation(overlayAnimation) {
                         nav.exitRoutePreview(returnToDetail: placeVM.selectedPlace != nil)
                     }
+                }
+            )
+        }
+        .fullScreenCover(
+            isPresented: $isSearchCoverPresented,
+            onDismiss: {
+                // Restores PlaceDetailSheet (if nav.mode == .placeDetail) without resetting camera or POI
+                isSearchPresented = false
+                searchFromVoice = false
+            }
+        ) {
+            SearchOverlay(
+                searchModel: searchModel,
+                focusOnVoice: searchFromVoice,
+                onClose: {
+                    isSearchCoverPresented = false
+                },
+                onSelectResult: { place in
+                    if let place {
+                        openPlaceDetail(place)
+                    }
+                    isSearchCoverPresented = false
                 }
             )
         }
@@ -600,9 +603,19 @@ struct NavigationMapView: View {
     // MARK: - Actions & Camera
 
     private func openSearch(voice: Bool) {
+        let wasShowingSheet = (nav.mode == .placeDetail && placeVM.selectedPlace != nil)
         searchFromVoice = voice
-        withAnimation(overlayAnimation) {
-            isSearchPresented = true
+        // Immediately hide PlaceDetailSheet via binding guard without clearing selectedPlace (BUG-001)
+        isSearchPresented = true
+        if wasShowingSheet {
+            // Wait briefly for UIKit sheet dismissal so presenting fullScreenCover never collides
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                if isSearchPresented {
+                    isSearchCoverPresented = true
+                }
+            }
+        } else {
+            isSearchCoverPresented = true
         }
     }
 

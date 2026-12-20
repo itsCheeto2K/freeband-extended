@@ -31,7 +31,7 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSBluetoothAlwaysUsageDescription: Freeband uses Bluetooth to talk directly to the band on your wrist.
-        NSLocationWhenInUseUsageDescription: If you turn on Share location with the band, Freeband sends this phone's location to your band when the band asks for it. It goes nowhere else.
+        NSLocationWhenInUseUsageDescription: Freeband uses your location to show your position on the map, provide navigation directions, and optionally share it with your band when you turn that on.
         ITSAppUsesNonExemptEncryption: false
         LSApplicationCategoryType: public.app-category.healthcare-fitness
         UILaunchScreen: {}
@@ -41,7 +41,7 @@ targets:
         UIRequiredDeviceCapabilities: [bluetooth-le]
         # Stay connected (docs/STAY-CONNECTED.md): Bluetooth events in the background, and ringing for Find Phone.
         # fetch: background refresh runs a sync (AppModel.registerBackgroundRefresh).
-        UIBackgroundModes: [bluetooth-central, audio, fetch]
+        UIBackgroundModes: [bluetooth-central, audio, fetch, location]
         BGTaskSchedulerPermittedIdentifiers: [dev.cobanov.freeband.sync]
     settings:
       base:
