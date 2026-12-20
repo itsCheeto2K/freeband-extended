@@ -99,6 +99,9 @@ final class NavigationCoordinator: ObservableObject {
     // Saved trips (separate from saved places)
     @Published private(set) var savedTrips: [SavedTrip] = []
 
+    /// Speed-compensated, emoji-free watch alert engine for Redmi Watch 5 Active.
+    let alertEngine = WatchNavigationAlertEngine()
+
     private var routeTask: Task<Void, Never>?
     private var rerouteTask: Task<Void, Never>?
     private var lastAlertKey: String?
@@ -323,27 +326,26 @@ final class NavigationCoordinator: ObservableObject {
                 mode = .arrived
                 remainingDistance = 0
                 remainingTime = 0
-                sendWatchAlert(
+                let msg = WatchNotificationFormatter.formatEvent(
                     key: "arrived-\(dest.id)",
-                    title: "Đã đến nơi",
-                    body: dest.name,
-                    band: band,
-                    model: model
+                    line1: "Đã đến nơi",
+                    line2: dest.name
                 )
+                sendWatchAlert(key: msg.key, title: msg.title, body: msg.body, band: band, model: model)
                 return
             }
             if distToDest <= 150 {
-                sendWatchAlert(
+                let msg = WatchNotificationFormatter.formatEvent(
                     key: "approaching-\(dest.id)",
-                    title: "Sắp đến nơi",
-                    body: "\(dest.name) · \(Self.formatDistance(distToDest))",
-                    band: band,
-                    model: model
+                    line1: WatchNotificationFormatter.formatWatchDistance(distToDest),
+                    line2: "Sắp đến nơi",
+                    line3: dest.name
                 )
+                sendWatchAlert(key: msg.key, title: msg.title, body: msg.body, band: band, model: model)
             }
         }
 
-        // Advance maneuvers along steps
+        // Advance maneuvers along steps and fire speed-compensated Redmi Watch 5 Active alerts
         let steps = route.steps.filter { !$0.instructions.isEmpty }
         if !steps.isEmpty {
             let clamped = min(currentStepIndex, steps.count - 1)
@@ -356,23 +358,15 @@ final class NavigationCoordinator: ObservableObject {
                 currentStepIndex = clamped + 1
             }
 
-            let active = steps[min(currentStepIndex, steps.count - 1)]
-            if distToStepEnd <= 120 && distToStepEnd > 40 {
-                sendWatchAlert(
-                    key: "prepare-\(currentStepIndex)",
-                    title: "Chuẩn bị rẽ",
-                    body: "\(Self.formatDistance(distToStepEnd)) · \(active.instructions)",
-                    band: band,
-                    model: model
-                )
-            } else if distToStepEnd <= 40 {
-                sendWatchAlert(
-                    key: "turn-\(currentStepIndex)",
-                    title: "Sắp đến điểm rẽ",
-                    body: active.instructions,
-                    band: band,
-                    model: model
-                )
+            let activeIdx = min(currentStepIndex, steps.count - 1)
+            let active = steps[activeIdx]
+            if let alert = alertEngine.evaluateTurn(
+                stepIndex: activeIdx,
+                rawInstruction: active.instructions,
+                distanceMeters: distToStepEnd,
+                speedMetersPerSecond: userLocation.speed
+            ) {
+                sendWatchAlert(key: alert.key, title: alert.title, body: alert.body, band: band, model: model)
             }
         }
 
@@ -418,6 +412,7 @@ final class NavigationCoordinator: ObservableObject {
         offRouteCount = 0
         lastAlertKey = nil
         watchNotificationStatus = nil
+        alertEngine.reset()
         mode = .exploring
     }
 
@@ -458,11 +453,16 @@ final class NavigationCoordinator: ObservableObject {
         isRerouting = false
         offRouteCount = 0
         lastAlertKey = nil
+        alertEngine.reset()
         mode = .activeNavigation
 
-        let title = "Bắt đầu hành trình"
-        let body = "\(destination?.name ?? "Điểm đến") · \(Self.formatDuration(route.expectedTravelTime))"
-        sendWatchAlert(key: "start-\(route.distance)", title: title, body: body, band: band, model: model)
+        let startMsg = WatchNotificationFormatter.formatEvent(
+            key: "start-\(route.distance)",
+            line1: Self.formatDuration(route.expectedTravelTime),
+            line2: "Bắt đầu đi",
+            line3: destination?.name ?? "Điểm đến"
+        )
+        sendWatchAlert(key: startMsg.key, title: startMsg.title, body: startMsg.body, band: band, model: model)
     }
 
     private func triggerReroute(from userLocation: CLLocation, band: Band?, model: AppModel) {
@@ -490,13 +490,14 @@ final class NavigationCoordinator: ObservableObject {
                     self.remainingDistance = newRoute.distance
                     self.remainingTime = newRoute.expectedTravelTime
                     self.offRouteCount = 0
-                    self.sendWatchAlert(
+                    self.alertEngine.reset()
+                    let rerouteMsg = WatchNotificationFormatter.formatEvent(
                         key: "rerouted-\(Int(Date().timeIntervalSince1970 / 20))",
-                        title: "Đã cập nhật lộ trình",
-                        body: "\(Self.formatDuration(newRoute.expectedTravelTime)) · \(Self.formatDistance(newRoute.distance))",
-                        band: band,
-                        model: model
+                        line1: Self.formatDuration(newRoute.expectedTravelTime),
+                        line2: "Lộ trình mới",
+                        line3: Self.formatDistance(newRoute.distance)
                     )
+                    self.sendWatchAlert(key: rerouteMsg.key, title: rerouteMsg.title, body: rerouteMsg.body, band: band, model: model)
                 }
             } catch {
                 guard !Task.isCancelled else { return }

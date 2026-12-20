@@ -12,6 +12,7 @@ struct RoutePreviewSheet: View {
     let onClose: () -> Void
 
     @State private var presentationDetent: PresentationDetent = .fraction(0.37)
+    @State private var showsWatchAlertOptions = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -21,6 +22,19 @@ struct RoutePreviewSheet: View {
                     .font(.system(size: 19, weight: .bold))
                     .foregroundStyle(MapSearchTheme.chipText)
                 Spacer()
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showsWatchAlertOptions.toggle()
+                    }
+                } label: {
+                    Image(systemName: "applewatch")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(showsWatchAlertOptions ? PlaceDetailTheme.brightTeal : MapSearchTheme.chipText)
+                        .frame(width: 32, height: 32)
+                        .background(Circle().fill(PlaceDetailTheme.iconButtonBackground))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Tùy chọn thông báo đồng hồ"))
                 Button(action: onClose) {
                     Image(systemName: "xmark")
                         .font(.system(size: 14, weight: .bold))
@@ -87,6 +101,12 @@ struct RoutePreviewSheet: View {
             )
             .padding(.horizontal, 16)
 
+            if showsWatchAlertOptions {
+                WatchAlertSettingsCard(engine: coordinator.alertEngine)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+            }
+
             Spacer(minLength: 8)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -95,5 +115,56 @@ struct RoutePreviewSheet: View {
         .presentationDragIndicator(.visible)
         .presentationCornerRadius(24)
         .presentationBackground(PlaceDetailTheme.sheetBackground)
+    }
+}
+
+/// Compact 3-mode alert selector for Redmi Watch 5 Active (Minimal / Standard / Detailed + latency tuning).
+private struct WatchAlertSettingsCard: View {
+    @ObservedObject var engine: WatchNavigationAlertEngine
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Thông báo Redmi Watch")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(MapSearchTheme.chipText)
+                Spacer()
+                Text("Độ trễ: \(String(format: "%.1fs", engine.estimatedLatencySeconds))")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(PlaceDetailTheme.brightTeal)
+            }
+
+            HStack(spacing: 8) {
+                ForEach(WatchAlertVerbosity.allCases) { mode in
+                    let active = engine.verbosity == mode
+                    Button {
+                        engine.verbosity = mode
+                    } label: {
+                        Text(mode.title)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(active ? PlaceDetailTheme.brightTealText : MapSearchTheme.chipText)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 30)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(active ? PlaceDetailTheme.brightTeal : PlaceDetailTheme.iconButtonBackground)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Text(engine.verbosity.subtitle)
+                .font(.system(size: 11.5))
+                .foregroundStyle(MapSearchTheme.secondaryText)
+
+            Slider(value: $engine.estimatedLatencySeconds, in: 0...6, step: 0.5)
+                .tint(PlaceDetailTheme.brightTeal)
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(PlaceDetailTheme.cardBackground)
+        )
     }
 }
