@@ -5,8 +5,9 @@ import UIKit
 
 /// Google Maps-inspired user location marker:
 /// - Solid blue dot (#4285F4) with white border and soft shadow (gray when stale)
-/// - UIKit + `CALayer` + `CADisplayLink` heading cone rendered at native screen refresh rate
-///   (60 FPS on iPhone 11) with **zero SwiftUI body invalidations** on sensor/camera ticks.
+/// - Pre-rendered `UIImage` heading cone inside `UIView` driven by `CADisplayLink`
+///   rotating `layer.transform` with **zero offscreen mask compositing** and
+///   **zero SwiftUI body invalidations** on sensor/camera ticks.
 struct UserLocationMarker: View {
     var locationState: UserLocationState
     var headingManager: NavigationHeadingManager
@@ -30,7 +31,7 @@ struct UserLocationMarker: View {
                     .allowsHitTesting(false)
             }
 
-            // Blue location dot (20pt total with 2.5pt white border) — stable, never rebuilt on heading ticks
+            // Blue location dot (20pt total with 2.5pt white border)
             Circle()
                 .fill(dotColor)
                 .frame(width: 20, height: 20)
@@ -57,8 +58,6 @@ struct UserLocationMarker: View {
     }
 }
 
-/// Bridges `HeadingConeUIView` into SwiftUI.
-/// Updates only via `NavigationHeadingManager.onStateChanged` → `CADisplayLink` → `CALayer.transform`.
 private struct HeadingConeRepresentable: UIViewRepresentable {
     let headingManager: NavigationHeadingManager
 
@@ -77,34 +76,34 @@ private struct HeadingConeRepresentable: UIViewRepresentable {
     }
 }
 
-/// Pure UIKit + CoreAnimation heading cone driven by `CADisplayLink`.
-/// - Zero SwiftUI body evaluations per frame
-/// - Zero Path rebuilds per frame (only updates `coneLayer.transform`)
-/// - Auto-pauses display link when settled (`|delta| < 0.08°`)
-/// - Uses real `deltaTime` + `shortestAngleDelta` for crisp, lag-free, spin-free 60 FPS rotation
+/// Pure GPU-textured `UIImageView` heading cone driven by `CADisplayLink`.
+/// Eliminates the `CAGradientLayer` + `CAShapeLayer` offscreen mask pass per frame.
 @MainActor
 private final class HeadingConeUIView: UIView {
-    private let coneLayer = CAGradientLayer()
-    private let coneMask = CAShapeLayer()
+    private let coneImageView = UIImageView()
 
     private weak var headingManager: NavigationHeadingManager?
     private var displayLink: CADisplayLink?
 
     private var targetRelativeHeading: Double?
     private var renderedRelativeHeading: Double?
-    private var currentSpreadDegrees: Double = 55
+    private var currentSpreadBucket: Int = 55
     private var lastFrameTimestamp: CFTimeInterval?
 
-    /// Time constant (seconds) for frame-rate-independent exponential smoothing.
-    /// Smaller than SwiftUI smoothing so the cone responds crisply with minimal lag.
     private static let timeConstant: Double = 0.085
     private static let settleThresholdDegrees: Double = 0.08
+    private static let coneSize = CGSize(width: 104, height: 104)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
         isUserInteractionEnabled = false
-        setupLayers()
+
+        coneImageView.frame = CGRect(origin: .zero, size: Self.coneSize)
+        coneImageView.contentMode = .scaleAspectFit
+        coneImageView.isHidden = true
+        coneImageView.image = Self.renderConeImage(spreadDegrees: Double(currentSpreadBucket))
+        addSubview(coneImageView)
     }
 
     required init?(coder: NSCoder) {
@@ -113,9 +112,7 @@ private final class HeadingConeUIView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        coneLayer.frame = bounds
-        coneMask.frame = bounds
-        rebuildMaskPath(spreadDegrees: currentSpreadDegrees)
+        coneImageView.center = CGPoint(x: bounds.midX, y: bounds.midY)
     }
 
     override func removeFromSuperview() {
@@ -127,7 +124,6 @@ private final class HeadingConeUIView: UIView {
         guard headingManager !== manager else { return }
         headingManager = manager
 
-        // Apply initial state immediately if available
         applyTarget(
             deviceHeading: manager.targetHeading,
             cameraHeading: manager.cameraHeading,
@@ -145,44 +141,6 @@ private final class HeadingConeUIView: UIView {
         stopDisplayLink()
     }
 
-    private func setupLayers() {
-        coneLayer.type = .radial
-        coneLayer.startPoint = CGPoint(x: 0.5, y: 0.5)
-        coneLayer.endPoint = CGPoint(x: 1.0, y: 1.0)
-        coneLayer.colors = [
-            UIColor(hex: 0x2563EB, alpha: 0.65).cgColor,
-            UIColor(hex: 0x4285F4, alpha: 0.28).cgColor,
-            UIColor(hex: 0x4285F4, alpha: 0.02).cgColor
-        ]
-        coneLayer.locations = [0.08, 0.55, 1.0]
-        coneLayer.frame = bounds
-        coneLayer.isHidden = true
-        coneLayer.mask = coneMask
-        layer.addSublayer(coneLayer)
-
-        rebuildMaskPath(spreadDegrees: currentSpreadDegrees)
-    }
-
-    private func rebuildMaskPath(spreadDegrees: Double) {
-        let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        let radius = min(bounds.width, bounds.height) / 2
-        guard radius > 0 else { return }
-
-        let halfRad = (spreadDegrees / 2.0) * .pi / 180.0
-        let path = UIBezierPath()
-        path.move(to: center)
-        // North is -pi/2 in UIKit coordinates
-        path.addArc(
-            withCenter: center,
-            radius: radius,
-            startAngle: -.pi / 2 - halfRad,
-            endAngle: -.pi / 2 + halfRad,
-            clockwise: true
-        )
-        path.close()
-        coneMask.path = path.cgPath
-    }
-
     private func applyTarget(
         deviceHeading: Double?,
         cameraHeading: Double,
@@ -191,27 +149,26 @@ private final class HeadingConeUIView: UIView {
         guard let deviceHeading, accuracy >= 0 else {
             targetRelativeHeading = nil
             renderedRelativeHeading = nil
-            coneLayer.isHidden = true
+            coneImageView.isHidden = true
             stopDisplayLink()
             return
         }
 
-        // Update spread angle only when it meaningfully changes (> 3°)
-        let desiredSpread = min(max(accuracy * 2.2, 34), 110)
-        if abs(desiredSpread - currentSpreadDegrees) > 3 {
-            currentSpreadDegrees = desiredSpread
-            rebuildMaskPath(spreadDegrees: desiredSpread)
+        // Quantize spread to 10° buckets so we rarely re-render the cached cone bitmap
+        let rawSpread = min(max(accuracy * 2.2, 34), 110)
+        let bucket = Int((rawSpread / 10.0).rounded()) * 10
+        if bucket != currentSpreadBucket {
+            currentSpreadBucket = bucket
+            coneImageView.image = Self.renderConeImage(spreadDegrees: Double(bucket))
         }
 
-        coneLayer.isHidden = false
+        coneImageView.isHidden = false
         let rawRelative = shortestAngleDelta(from: cameraHeading, to: deviceHeading)
 
         if let current = renderedRelativeHeading {
-            // Keep target continuous & unwrapped relative to current rendered angle
             targetRelativeHeading = current + shortestAngleDelta(from: current, to: rawRelative)
             ensureDisplayLinkRunning()
         } else {
-            // First valid heading snaps immediately without startup spin
             renderedRelativeHeading = rawRelative
             targetRelativeHeading = rawRelative
             setConeRotation(degrees: rawRelative)
@@ -271,7 +228,47 @@ private final class HeadingConeUIView: UIView {
         let radians = CGFloat(degrees * .pi / 180.0)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        coneLayer.transform = CATransform3DMakeRotation(radians, 0, 0, 1)
+        coneImageView.layer.transform = CATransform3DMakeRotation(radians, 0, 0, 1)
         CATransaction.commit()
+    }
+
+    /// Pre-renders the radial-gradient sector ONCE into a bitmap (`UIImage`).
+    private static func renderConeImage(spreadDegrees: Double) -> UIImage {
+        let renderer = UIGraphicsImageRenderer(size: coneSize)
+        return renderer.image { ctx in
+            let cg = ctx.cgContext
+            let center = CGPoint(x: coneSize.width / 2, y: coneSize.height / 2)
+            let radius = min(coneSize.width, coneSize.height) / 2
+            let halfRad = (spreadDegrees / 2.0) * .pi / 180.0
+
+            cg.move(to: center)
+            cg.addArc(
+                center: center,
+                radius: radius,
+                startAngle: -.pi / 2 - halfRad,
+                endAngle: -.pi / 2 + halfRad,
+                clockwise: false
+            )
+            cg.closePath()
+            cg.clip()
+
+            let colors = [
+                UIColor(hex: 0x2563EB, alpha: 0.65).cgColor,
+                UIColor(hex: 0x4285F4, alpha: 0.28).cgColor,
+                UIColor(hex: 0x4285F4, alpha: 0.02).cgColor
+            ] as CFArray
+            let locations: [CGFloat] = [0.12, 0.55, 1.0]
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            if let gradient = CGGradient(colorsSpace: colorSpace, colors: colors, locations: locations) {
+                cg.drawRadialGradient(
+                    gradient,
+                    startCenter: center,
+                    startRadius: 4,
+                    endCenter: center,
+                    endRadius: radius,
+                    options: []
+                )
+            }
+        }
     }
 }

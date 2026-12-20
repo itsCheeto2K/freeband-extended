@@ -12,6 +12,38 @@ enum NavigationMode: Equatable {
     case arrived
 }
 
+/// Stable wrapper around `MKRoute` so SwiftUI `ForEach` never relies on fragile array offsets.
+struct RouteOption: Identifiable {
+    let id: String
+    let route: MKRoute
+    let polylinePoints: [CLLocationCoordinate2D]
+
+    init(route: MKRoute) {
+        let start = route.polyline.pointCount > 0 ? route.polyline.points()[0].coordinate : CLLocationCoordinate2D()
+        let mid = NavigationCoordinator.midpoint(of: route.polyline)
+        let end = route.polyline.pointCount > 0 ? route.polyline.points()[route.polyline.pointCount - 1].coordinate : CLLocationCoordinate2D()
+        self.id = String(
+            format: "%.0f-%.0f-%.4f,%.4f-%.4f,%.4f-%.4f,%.4f",
+            route.distance, route.expectedTravelTime,
+            start.latitude, start.longitude,
+            mid.latitude, mid.longitude,
+            end.latitude, end.longitude
+        )
+        self.route = route
+        self.polylinePoints = Self.samplePoints(from: route.polyline, count: 9)
+    }
+
+    private static func samplePoints(from polyline: MKPolyline, count: Int) -> [CLLocationCoordinate2D] {
+        let total = polyline.pointCount
+        guard total > 0 else { return [] }
+        let pts = polyline.points()
+        return (0..<count).map { i in
+            let idx = min(total - 1, Int(Double(i) / Double(max(count - 1, 1)) * Double(total - 1)))
+            return pts[idx].coordinate
+        }
+    }
+}
+
 struct SavedTrip: Codable, Identifiable, Equatable {
     var id: String
     var destinationName: String
@@ -41,8 +73,8 @@ final class NavigationCoordinator: ObservableObject {
         willSet { objectWillChange.send() }
     }
 
-    @Published private(set) var routeOptions: [MKRoute] = []
-    @Published var selectedRouteIndex: Int = 0
+    @Published private(set) var routeOptions: [RouteOption] = []
+    @Published var selectedRouteID: String?
     @Published private(set) var isLoadingRoutes = false
     @Published var routeError: String?
     @Published private(set) var modeETAs: [PlaceTransportMode: String] = [:]
@@ -78,9 +110,24 @@ final class NavigationCoordinator: ObservableObject {
         }
     }
 
+    var selectedRouteOption: RouteOption? {
+        if let id = selectedRouteID, let match = routeOptions.first(where: { $0.id == id }) {
+            return match
+        }
+        return routeOptions.first
+    }
+
     var selectedRoute: MKRoute? {
-        guard routeOptions.indices.contains(selectedRouteIndex) else { return routeOptions.first }
-        return routeOptions[selectedRouteIndex]
+        selectedRouteOption?.route
+    }
+
+    var alternativeRouteOptions: [RouteOption] {
+        guard let selectedID = selectedRouteOption?.id else { return [] }
+        return routeOptions.filter { $0.id != selectedID }
+    }
+
+    var isSelectedRouteRecommended: Bool {
+        selectedRouteOption?.id == routeOptions.first?.id
     }
 
     var currentStep: MKRoute.Step? {
@@ -142,7 +189,7 @@ final class NavigationCoordinator: ObservableObject {
     func setTransportMode(_ newMode: PlaceTransportMode, userLocation: CLLocation?) {
         transportMode = newMode
         routeOptions = []
-        selectedRouteIndex = 0
+        selectedRouteID = nil
         calculateRoutes(userLocation: userLocation)
     }
 
@@ -156,9 +203,9 @@ final class NavigationCoordinator: ObservableObject {
         calculateRoutes(userLocation: userLocation)
     }
 
-    func selectRoute(at index: Int) {
-        guard routeOptions.indices.contains(index) else { return }
-        selectedRouteIndex = index
+    func selectRoute(id: String) {
+        guard routeOptions.contains(where: { $0.id == id }) else { return }
+        selectedRouteID = id
     }
 
     func calculateRoutes(userLocation: CLLocation?) {
@@ -166,6 +213,7 @@ final class NavigationCoordinator: ObservableObject {
         guard let dest = destination else { return }
         guard let originCoord = customOrigin?.coordinate ?? userLocation?.coordinate else {
             routeOptions = []
+            selectedRouteID = nil
             routeError = "Cần vị trí GPS hợp lệ để tính tuyến đường."
             isLoadingRoutes = false
             return
@@ -184,9 +232,10 @@ final class NavigationCoordinator: ObservableObject {
                 guard !Task.isCancelled else { return }
                 self.isLoadingRoutes = false
                 let sorted = response.routes.sorted { $0.expectedTravelTime < $1.expectedTravelTime }
-                self.routeOptions = sorted
-                self.selectedRouteIndex = 0
-                if let fastest = sorted.first {
+                let deduped = Self.deduplicateRoutes(sorted.map(RouteOption.init))
+                self.routeOptions = deduped
+                self.selectedRouteID = deduped.first?.id
+                if let fastest = deduped.first?.route {
                     self.modeETAs[currentMode] = Self.formatDuration(fastest.expectedTravelTime)
                 } else {
                     self.routeError = "Không tìm thấy tuyến đường khả dụng."
@@ -195,6 +244,7 @@ final class NavigationCoordinator: ObservableObject {
                 guard !Task.isCancelled else { return }
                 self.isLoadingRoutes = false
                 self.routeOptions = []
+                self.selectedRouteID = nil
                 self.routeError = "Không thể tính tuyến đường cho phương tiện này."
             }
         }
@@ -238,8 +288,9 @@ final class NavigationCoordinator: ObservableObject {
                     self.routeError = "Không tìm thấy tuyến đường đến địa điểm này."
                     return
                 }
-                self.routeOptions = [route]
-                self.selectedRouteIndex = 0
+                let option = RouteOption(route: route)
+                self.routeOptions = [option]
+                self.selectedRouteID = option.id
                 self.beginSession(with: route, band: band, model: model)
             } catch {
                 guard !Task.isCancelled else { return }
@@ -340,7 +391,7 @@ final class NavigationCoordinator: ObservableObject {
         routeTask?.cancel()
         isLoadingRoutes = false
         routeOptions = []
-        selectedRouteIndex = 0
+        selectedRouteID = nil
         routeError = nil
         customOrigin = nil
         mode = returnToDetail ? .placeDetail : .exploring
@@ -518,10 +569,77 @@ final class NavigationCoordinator: ObservableObject {
     }
 
     static func midpoint(of polyline: MKPolyline) -> CLLocationCoordinate2D {
+        coordinate(on: polyline, atFraction: 0.5)
+    }
+
+    static func coordinate(on polyline: MKPolyline, atFraction fraction: Double) -> CLLocationCoordinate2D {
         let count = polyline.pointCount
         guard count > 0 else { return CLLocationCoordinate2D() }
-        let mid = polyline.points()[count / 2]
-        return mid.coordinate
+        let idx = min(max(Int(Double(count - 1) * fraction), 0), count - 1)
+        return polyline.points()[idx].coordinate
+    }
+
+    /// Geometry-based route deduplication: never deduplicates by ETA alone.
+    /// Two routes are treated as duplicates only when their total distance AND sampled polyline
+    /// geometry are nearly identical (average separation < 60 m and distance delta < 5%).
+    private static func deduplicateRoutes(_ options: [RouteOption]) -> [RouteOption] {
+        var kept: [RouteOption] = []
+        for candidate in options {
+            let isDuplicate = kept.contains { existing in
+                let maxDist = max(existing.route.distance, candidate.route.distance)
+                guard maxDist > 0 else { return true }
+                let distRatio = abs(existing.route.distance - candidate.route.distance) / maxDist
+                guard distRatio < 0.05 else { return false }
+
+                let pairs = min(existing.polylinePoints.count, candidate.polylinePoints.count)
+                guard pairs > 0 else { return false }
+                var totalSep: CLLocationDistance = 0
+                for i in 0..<pairs {
+                    let a = MKMapPoint(existing.polylinePoints[i])
+                    let b = MKMapPoint(candidate.polylinePoints[i])
+                    totalSep += a.distance(to: b)
+                }
+                let avgSep = totalSep / Double(pairs)
+                return avgSep < 60
+            }
+            if !isDuplicate {
+                kept.append(candidate)
+            }
+        }
+        return kept
+    }
+
+    /// Picks non-overlapping ETA label coordinates across routes for the current visible map span.
+    /// The selected route always gets priority; an alternate route tries multiple anchor points
+    /// and hides ONLY its label (never the polyline) if all candidates collide.
+    func computeETALabelPlacements(visibleSpan: MKCoordinateSpan?) -> [(option: RouteOption, coordinate: CLLocationCoordinate2D, isSelected: Bool)] {
+        guard let selected = selectedRouteOption else { return [] }
+        let latThreshold = max((visibleSpan?.latitudeDelta ?? 0.03) * 0.085, 0.0008)
+        let lonThreshold = max((visibleSpan?.longitudeDelta ?? 0.03) * 0.19, 0.0014)
+
+        var placed: [(option: RouteOption, coordinate: CLLocationCoordinate2D, isSelected: Bool)] = []
+        let selectedCoord = Self.midpoint(of: selected.route.polyline)
+        placed.append((selected, selectedCoord, true))
+
+        let candidateFractions: [Double] = [0.5, 0.35, 0.65, 0.25, 0.75]
+        for alt in alternativeRouteOptions {
+            var chosen: CLLocationCoordinate2D?
+            for frac in candidateFractions {
+                let candidate = Self.coordinate(on: alt.route.polyline, atFraction: frac)
+                let collides = placed.contains { existing in
+                    abs(existing.coordinate.latitude - candidate.latitude) < latThreshold &&
+                    abs(existing.coordinate.longitude - candidate.longitude) < lonThreshold
+                }
+                if !collides {
+                    chosen = candidate
+                    break
+                }
+            }
+            if let chosen {
+                placed.append((alt, chosen, false))
+            }
+        }
+        return placed
     }
 
     private static func coordinate(atEndOf polyline: MKPolyline) -> CLLocationCoordinate2D {

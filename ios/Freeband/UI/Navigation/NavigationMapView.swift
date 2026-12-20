@@ -58,26 +58,28 @@ struct NavigationMapView: View {
                         .stroke(Color(hex: 0x4285F4).opacity(0.32), lineWidth: 1)
                 }
 
-                // Route Preview polylines (alternates darker/translucent, selected bright cyan/teal)
+                // Route Preview polylines (stable RouteOption ID; selected rendered once, alternates separate)
                 if nav.mode == .routePreview {
-                    ForEach(Array(nav.routeOptions.enumerated()), id: \.offset) { idx, route in
-                        if idx != nav.selectedRouteIndex {
-                            MapPolyline(route.polyline)
-                                .stroke(Color(hex: 0x2C5F8A).opacity(0.55), lineWidth: 5)
-                        }
+                    ForEach(nav.alternativeRouteOptions) { option in
+                        MapPolyline(option.route.polyline)
+                            .stroke(Color(hex: 0x2C5F8A).opacity(0.55), lineWidth: 5)
                     }
-                    if let selected = nav.selectedRoute {
-                        MapPolyline(selected.polyline)
+                    if let selected = nav.selectedRouteOption {
+                        MapPolyline(selected.route.polyline)
                             .stroke(PlaceDetailTheme.brightTeal, lineWidth: 7)
                     }
-                    ForEach(Array(nav.routeOptions.enumerated()), id: \.offset) { idx, route in
-                        Annotation("", coordinate: NavigationCoordinator.midpoint(of: route.polyline), anchor: .center) {
+                    // Collision-checked ETA labels (selected route always wins; overlapping alternate label is hidden)
+                    ForEach(
+                        nav.computeETALabelPlacements(visibleSpan: searchModel.currentRegion?.span),
+                        id: \.option.id
+                    ) { placement in
+                        Annotation("", coordinate: placement.coordinate, anchor: .center) {
                             RouteETALabel(
-                                durationText: NavigationCoordinator.formatDuration(route.expectedTravelTime),
-                                isSelected: idx == nav.selectedRouteIndex
+                                durationText: NavigationCoordinator.formatDuration(placement.option.route.expectedTravelTime),
+                                isSelected: placement.isSelected
                             ) {
                                 withAnimation(overlayAnimation) {
-                                    nav.selectRoute(at: idx)
+                                    nav.selectRoute(id: placement.option.id)
                                 }
                             }
                         }
@@ -229,8 +231,8 @@ struct NavigationMapView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
 
-            // PLACE DETAIL MODE UI (Search Bar visible unless expanded; 60 FPS sheet)
-            if nav.mode == .placeDetail, let selected = placeVM.selectedPlace {
+            // PLACE DETAIL MODE UI (Search Bar + Look Around pill; sheet itself is native .sheet below)
+            if nav.mode == .placeDetail, let _ = placeVM.selectedPlace {
                 if placeVM.sheetDetent != .expanded && !isSearchPresented {
                     VStack(spacing: 8) {
                         FloatingSearchBar(
@@ -272,37 +274,6 @@ struct NavigationMapView: View {
                     }
                     .transition(.opacity)
                 }
-
-                PlaceDetailSheet(
-                    viewModel: placeVM,
-                    isSaved: searchModel.isSaved(selected),
-                    userLocation: location.lastLocation,
-                    onToggleSave: {
-                        searchModel.toggleSaved(selected)
-                    },
-                    onDirections: {
-                        // Flow A: POI Detail -> Route Preview
-                        nav.enterRoutePreview(destination: selected, userLocation: location.lastLocation)
-                        fitCameraToRoutePreview()
-                    },
-                    onStartNavigation: {
-                        // Flow B: Direct Start -> calculate route -> Active Navigation
-                        nav.startDirectNavigation(
-                            destination: selected,
-                            userLocation: location.lastLocation,
-                            band: activeBand,
-                            model: model
-                        )
-                    },
-                    onOpenLookAround: {
-                        if let scene = placeVM.lookAroundScene {
-                            lookAroundScene = scene
-                            isLookAroundPresented = true
-                        }
-                    },
-                    onClose: closePlaceDetail
-                )
-                .transition(.move(edge: .bottom))
             }
 
             // CALCULATING ROUTE (Direct Start Flow B loading state)
@@ -422,6 +393,48 @@ struct NavigationMapView: View {
             nav.mode = .placeDetail
             nav.routeError = nil
             focusCamera(on: feature.coordinate, distance: 1100, offsetForSheet: true)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { nav.mode == .placeDetail && placeVM.selectedPlace != nil },
+                set: { presented in
+                    if !presented && nav.mode == .placeDetail {
+                        closePlaceDetail()
+                    }
+                }
+            )
+        ) {
+            if let selected = placeVM.selectedPlace {
+                PlaceDetailSheet(
+                    viewModel: placeVM,
+                    isSaved: searchModel.isSaved(selected),
+                    userLocation: location.lastLocation,
+                    onToggleSave: {
+                        searchModel.toggleSaved(selected)
+                    },
+                    onDirections: {
+                        // Flow A: POI Detail -> Route Preview
+                        nav.enterRoutePreview(destination: selected, userLocation: location.lastLocation)
+                        fitCameraToRoutePreview()
+                    },
+                    onStartNavigation: {
+                        // Flow B: Direct Start -> calculate route -> Active Navigation
+                        nav.startDirectNavigation(
+                            destination: selected,
+                            userLocation: location.lastLocation,
+                            band: activeBand,
+                            model: model
+                        )
+                    },
+                    onOpenLookAround: {
+                        if let scene = placeVM.lookAroundScene {
+                            lookAroundScene = scene
+                            isLookAroundPresented = true
+                        }
+                    },
+                    onClose: closePlaceDetail
+                )
+            }
         }
         .sheet(isPresented: $isLayersPresented) {
             MapLayersSheet(
@@ -588,16 +601,27 @@ struct NavigationMapView: View {
     private func fitCameraToRoutePreview() {
         guard let route = nav.selectedRoute else { return }
         suppressNextPanExit = true
+
+        // Effective visible map band on iPhone 11 between RouteEndpointPanel (~16% top)
+        // and RoutePreviewSheet (~37% bottom), leaving ~47% clear vertical space.
         let rect = route.polyline.boundingMapRect
-        // Pad rect vertically to leave room for the endpoint panel and bottom sheet
-        let padded = MKMapRect(
-            x: rect.minX - rect.size.width * 0.25,
-            y: rect.minY - rect.size.height * 0.35,
-            width: max(rect.size.width * 1.5, 800),
-            height: max(rect.size.height * 2.1, 1000)
-        )
+        let topObstructionFraction = 0.19
+        let bottomObstructionFraction = 0.40
+        let visibleHeightFraction = max(1.0 - topObstructionFraction - bottomObstructionFraction, 0.30)
+
+        let horizontalPadRatio = 0.24
+        let paddedWidth = max(rect.size.width * (1.0 + horizontalPadRatio * 2), 1400)
+
+        let verticalBreathRatio = 0.22
+        let desiredRouteHeight = max(rect.size.height * (1.0 + verticalBreathRatio), 900)
+        let totalHeight = desiredRouteHeight / visibleHeightFraction
+
+        let x = rect.midX - paddedWidth / 2
+        let y = (rect.midY - desiredRouteHeight / 2) - totalHeight * topObstructionFraction
+
+        let fitted = MKMapRect(x: x, y: y, width: paddedWidth, height: totalHeight)
         withAnimation(overlayAnimation) {
-            position = .rect(padded)
+            position = .rect(fitted)
         }
     }
 

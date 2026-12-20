@@ -72,7 +72,7 @@ struct RoutePreviewSheet: View {
                 } else if let route = coordinator.selectedRoute {
                     RouteSummaryView(
                         route: route,
-                        isRecommended: coordinator.selectedRouteIndex == 0
+                        isRecommended: coordinator.isSelectedRouteRecommended
                     )
                 } else if let err = coordinator.routeError {
                     Text(err)
