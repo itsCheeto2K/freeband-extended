@@ -1,5 +1,6 @@
 import CoreLocation
 import MapKit
+import SwiftUI
 
 /// Fetches real Apple MapKit data for selected POIs: `MKMapItem`, `MKLookAroundScene`, and `MKDirections`.
 final class PlaceDetailService {
