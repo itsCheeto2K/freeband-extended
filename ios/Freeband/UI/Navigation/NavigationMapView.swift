@@ -98,8 +98,7 @@ struct NavigationMapView: View {
                     Annotation("", coordinate: userLoc.coordinate, anchor: .center) {
                         UserLocationMarker(
                             locationState: location.locationState,
-                            headingManager: location.headingManager,
-                            cameraHeading: cameraHeading
+                            headingManager: location.headingManager
                         )
                     }
                     .annotationTitles(.hidden)
@@ -151,14 +150,15 @@ struct NavigationMapView: View {
                 }
             )
             .onMapCameraChange(frequency: .continuous) { context in
-                currentCamera = context.camera
-                cameraHeading = context.camera.heading
+                // Forward heading directly to UIKit CADisplayLink without rebuilding NavigationMapView.body
+                location.headingManager.setCameraHeading(context.camera.heading)
             }
             .onMapCameraChange(frequency: .onEnd) { context in
                 suppressNextPanExit = false
                 searchModel.currentRegion = context.region
                 currentCamera = context.camera
                 cameraHeading = context.camera.heading
+                location.headingManager.setCameraHeading(context.camera.heading)
             }
             .ignoresSafeArea(edges: .top)
 

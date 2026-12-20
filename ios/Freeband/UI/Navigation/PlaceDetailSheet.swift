@@ -174,8 +174,19 @@ struct PlaceDetailSheet: View {
                     style: .continuous
                 )
                 .fill(PlaceDetailTheme.sheetBackground)
-                .shadow(color: Color.black.opacity(0.35), radius: 14, x: 0, y: -4)
+                .overlay(
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: 24,
+                        bottomLeadingRadius: 0,
+                        bottomTrailingRadius: 0,
+                        topTrailingRadius: 24,
+                        style: .continuous
+                    )
+                    .strokeBorder(MapSearchTheme.divider, lineWidth: 0.75)
+                )
+                .shadow(color: Color.black.opacity(0.24), radius: 8, x: 0, y: -2)
             )
+            .compositingGroup()
             .overlay(alignment: .top) {
                 if let toastText {
                     Text(toastText)

@@ -26,26 +26,37 @@ func shortestAngleDelta(from current: Double, to target: Double) -> Double {
     return delta
 }
 
-/// Dedicated ObservableObject for heading updates so compass ticks ONLY re-render
-/// the heading cone leaf view — never `NavigationMapView`, `Map`, or `PlaceDetailSheet`.
+/// Pure sensor-to-target heading controller with **zero `@Published` SwiftUI churn**.
+/// Separates:
+/// - `rawHeading`: last raw sensor reading
+/// - `filteredHeading`: deadband-filtered reading
+/// - `targetHeading`: continuous unwrapped target angle sent directly to the UIKit `CADisplayLink` layer
+/// - `cameraHeading`: current map camera heading (updated without triggering `NavigationMapView.body` rebuilds)
 @MainActor
-final class NavigationHeadingManager: ObservableObject {
-    /// Continuous **unwrapped** heading in degrees (may exceed [0, 360) so interpolation never spins 360°).
-    @Published private(set) var unwrappedHeading: Double?
-    @Published private(set) var headingAccuracy: CLLocationDirection = -1
-    @Published private(set) var source: HeadingSource = .none
+final class NavigationHeadingManager {
+    private(set) var rawHeading: Double?
+    private(set) var filteredHeading: Double?
+    private(set) var targetHeading: Double?
+    private(set) var headingAccuracy: CLLocationDirection = -1
+    private(set) var cameraHeading: Double = 0
+    private(set) var source: HeadingSource = .none
 
-    // Tuning parameters (initial values for real-device tuning)
-    static let deadbandDegrees: Double = 2.5
-    static let smoothingTimeConstant: TimeInterval = 0.22 // seconds
+    /// Direct UIKit callback so `HeadingConeUIView` wakes its `CADisplayLink` with zero SwiftUI invalidation.
+    var onStateChanged: ((_ targetHeading: Double?, _ cameraHeading: Double, _ accuracy: CLLocationDirection) -> Void)?
+
+    // Responsive tuning parameters for 60Hz CADisplayLink interpolation
+    static let deadbandDegrees: Double = 1.5
     static let maxAcceptableAccuracy: CLLocationDirection = 35
-    static let minPublishInterval: TimeInterval = 1.0 / 20.0 // ~20 Hz UI ceiling
 
-    private var smoothedHeading: Double?
-    private var lastAcceptedRawHeading: Double?
-    private var lastUpdateTimestamp: TimeInterval?
-    private var lastPublishTimestamp: TimeInterval = 0
     private var lastDebugLogTimestamp: TimeInterval = 0
+    private var sensorUpdateCount: Int = 0
+    private var sensorWindowStart: TimeInterval = ProcessInfo.processInfo.systemUptime
+
+    func setCameraHeading(_ heading: Double) {
+        guard abs(shortestAngleDelta(from: cameraHeading, to: heading)) > 0.1 else { return }
+        cameraHeading = heading
+        onStateChanged?(targetHeading, cameraHeading, headingAccuracy)
+    }
 
     func updateDeviceHeading(_ newHeading: CLHeading) {
         guard newHeading.headingAccuracy >= 0,
@@ -56,87 +67,71 @@ final class NavigationHeadingManager: ObservableObject {
             return
         }
 
-        // Prefer trueHeading when valid; fallback to magneticHeading only if no trueHeading is available
-        let rawHeading = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
-        guard rawHeading >= 0 else { return }
+        let heading = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
+        guard heading >= 0 else { return }
 
-        ingest(rawHeading: rawHeading, accuracy: newHeading.headingAccuracy, source: .deviceHeading, rawTrue: newHeading.trueHeading, rawMag: newHeading.magneticHeading)
+        ingest(raw: heading, accuracy: newHeading.headingAccuracy, newSource: .deviceHeading)
     }
 
     func updateGPSCourse(_ location: CLLocation, isActiveNavigation: Bool) {
         guard isActiveNavigation,
-              location.speed >= 1.8, // ~6.5 km/h hysteresis before preferring GPS course
+              location.speed >= 1.8,
               location.course >= 0,
               location.courseAccuracy >= 0,
               location.courseAccuracy <= Self.maxAcceptableAccuracy else {
             return
         }
-        ingest(rawHeading: location.course, accuracy: location.courseAccuracy, source: .gpsCourse, rawTrue: -1, rawMag: -1)
+        ingest(raw: location.course, accuracy: location.courseAccuracy, newSource: .gpsCourse)
     }
 
     func clear() {
-        smoothedHeading = nil
-        lastAcceptedRawHeading = nil
-        lastUpdateTimestamp = nil
-        unwrappedHeading = nil
+        rawHeading = nil
+        filteredHeading = nil
+        targetHeading = nil
         headingAccuracy = -1
         source = .none
+        onStateChanged?(nil, cameraHeading, -1)
     }
 
-    private func ingest(
-        rawHeading: Double,
-        accuracy: CLLocationDirection,
-        source newSource: HeadingSource,
-        rawTrue: Double,
-        rawMag: Double
-    ) {
-        let now = ProcessInfo.processInfo.systemUptime
+    private func ingest(raw: Double, accuracy: CLLocationDirection, newSource: HeadingSource) {
+        rawHeading = raw
+        headingAccuracy = accuracy
+        source = newSource
 
-        // First valid sample initializes the continuous smoothed angle immediately
-        guard let currentSmoothed = smoothedHeading,
-              let lastAccepted = lastAcceptedRawHeading,
-              let lastTime = lastUpdateTimestamp else {
-            smoothedHeading = rawHeading
-            lastAcceptedRawHeading = rawHeading
-            lastUpdateTimestamp = now
-            lastPublishTimestamp = now
-            headingAccuracy = accuracy
-            source = newSource
-            unwrappedHeading = rawHeading
+        let now = ProcessInfo.processInfo.systemUptime
+        sensorUpdateCount += 1
+
+        guard let prevFiltered = filteredHeading, let prevTarget = targetHeading else {
+            filteredHeading = raw
+            targetHeading = raw
+            onStateChanged?(raw, cameraHeading, accuracy)
             return
         }
 
-        // Deadband compared against last ACCEPTED raw heading so slow turns still accumulate cleanly
-        let rawDelta = shortestAngleDelta(from: lastAccepted, to: rawHeading)
+        // Deadband compared against last accepted filtered heading so slow turns accumulate cleanly
+        let rawDelta = shortestAngleDelta(from: prevFiltered, to: raw)
         if abs(rawDelta) < Self.deadbandDegrees {
             return
         }
 
-        let dt = min(max(now - lastTime, 0.005), 0.5)
-        let delta = shortestAngleDelta(from: currentSmoothed, to: rawHeading)
-        let alpha = 1.0 - exp(-dt / Self.smoothingTimeConstant)
+        // Continuous unwrapped target heading — never modulo back to [0, 360)
+        let delta = shortestAngleDelta(from: prevTarget, to: raw)
+        let nextTarget = prevTarget + delta
 
-        // Keep continuous UNWRAPPED heading — NEVER modulo back to [0, 360)!
-        let nextSmoothed = currentSmoothed + alpha * delta
-
-        smoothedHeading = nextSmoothed
-        lastAcceptedRawHeading = rawHeading
-        lastUpdateTimestamp = now
-        headingAccuracy = accuracy
-        source = newSource
-
-        // Throttle SwiftUI publish rate (~20 Hz)
-        if now - lastPublishTimestamp >= Self.minPublishInterval {
-            lastPublishTimestamp = now
-            unwrappedHeading = nextSmoothed
-        }
+        filteredHeading = raw
+        targetHeading = nextTarget
+        onStateChanged?(nextTarget, cameraHeading, accuracy)
 
         #if DEBUG
-        if now - lastDebugLogTimestamp >= 0.4 {
+        if now - lastDebugLogTimestamp >= 0.5 {
+            let elapsed = max(now - sensorWindowStart, 0.001)
+            let hz = Double(sensorUpdateCount) / elapsed
             lastDebugLogTimestamp = now
+            sensorUpdateCount = 0
+            sensorWindowStart = now
             print(String(
-                format: "[HEADING] src=%@ raw=%.1f (t=%.1f m=%.1f) prev=%.1f Δ=%.1f smooth=%.1f acc=%.1f° dt=%.3fs",
-                newSource.rawValue, rawHeading, rawTrue, rawMag, currentSmoothed, delta, nextSmoothed, accuracy, dt
+                format: "[HEADING] src=%@ raw=%.1f target=%.1f Δ=%.1f cam=%.1f acc=%.1f° %.1fHz",
+                newSource.rawValue, raw, nextTarget, delta, cameraHeading, accuracy, hz
             ))
         }
         #endif
@@ -154,8 +149,7 @@ final class NavigationHeadingManager: ObservableObject {
 }
 
 /// Manages real CoreLocation GPS updates for the Navigation map tab.
-/// Heading ticks are forwarded to `headingManager` so this object does NOT trigger
-/// full `NavigationMapView` / `PlaceDetailSheet` re-renders on every compass movement.
+/// Heading ticks go straight into `headingManager` (no SwiftUI body rebuilds).
 @MainActor
 final class NavigationLocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published private(set) var authorizationStatus: CLAuthorizationStatus
@@ -163,7 +157,7 @@ final class NavigationLocationManager: NSObject, ObservableObject, CLLocationMan
     @Published private(set) var lastLocation: CLLocation?
     @Published private(set) var locationState: UserLocationState = .acquiring
 
-    /// Separate observable object observed ONLY by the heading cone leaf view.
+    /// Zero-SwiftUI-churn heading controller wired directly to `HeadingConeUIView`'s `CADisplayLink`.
     let headingManager = NavigationHeadingManager()
 
     var isActiveNavigation = false
@@ -275,8 +269,11 @@ final class NavigationLocationManager: NSObject, ObservableObject, CLLocationMan
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
         Task { @MainActor in
-            // While navigating with strong GPS course, headingManager already uses course; otherwise use device heading
-            if self.isActiveNavigation, let loc = self.lastLocation, loc.speed >= 1.8, loc.courseAccuracy >= 0, loc.courseAccuracy <= 30 {
+            if self.isActiveNavigation,
+               let loc = self.lastLocation,
+               loc.speed >= 1.8,
+               loc.courseAccuracy >= 0,
+               loc.courseAccuracy <= 30 {
                 return
             }
             self.headingManager.updateDeviceHeading(newHeading)
