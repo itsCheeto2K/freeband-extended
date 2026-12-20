@@ -12,6 +12,14 @@ enum NavigationMode: Equatable {
     case arrived
 }
 
+/// Placement result for a route ETA pill after collision checking.
+struct ETALabelPlacement: Identifiable {
+    let option: RouteOption
+    let coordinate: CLLocationCoordinate2D
+    let isSelected: Bool
+    var id: String { option.id }
+}
+
 /// Stable wrapper around `MKRoute` so SwiftUI `ForEach` never relies on fragile array offsets.
 struct RouteOption: Identifiable {
     let id: String
@@ -568,11 +576,11 @@ final class NavigationCoordinator: ObservableObject {
         return formatter.string(from: Date().addingTimeInterval(seconds))
     }
 
-    static func midpoint(of polyline: MKPolyline) -> CLLocationCoordinate2D {
+    nonisolated static func midpoint(of polyline: MKPolyline) -> CLLocationCoordinate2D {
         coordinate(on: polyline, atFraction: 0.5)
     }
 
-    static func coordinate(on polyline: MKPolyline, atFraction fraction: Double) -> CLLocationCoordinate2D {
+    nonisolated static func coordinate(on polyline: MKPolyline, atFraction fraction: Double) -> CLLocationCoordinate2D {
         let count = polyline.pointCount
         guard count > 0 else { return CLLocationCoordinate2D() }
         let idx = min(max(Int(Double(count - 1) * fraction), 0), count - 1)
@@ -612,14 +620,14 @@ final class NavigationCoordinator: ObservableObject {
     /// Picks non-overlapping ETA label coordinates across routes for the current visible map span.
     /// The selected route always gets priority; an alternate route tries multiple anchor points
     /// and hides ONLY its label (never the polyline) if all candidates collide.
-    func computeETALabelPlacements(visibleSpan: MKCoordinateSpan?) -> [(option: RouteOption, coordinate: CLLocationCoordinate2D, isSelected: Bool)] {
+    func computeETALabelPlacements(visibleSpan: MKCoordinateSpan?) -> [ETALabelPlacement] {
         guard let selected = selectedRouteOption else { return [] }
         let latThreshold = max((visibleSpan?.latitudeDelta ?? 0.03) * 0.085, 0.0008)
         let lonThreshold = max((visibleSpan?.longitudeDelta ?? 0.03) * 0.19, 0.0014)
 
-        var placed: [(option: RouteOption, coordinate: CLLocationCoordinate2D, isSelected: Bool)] = []
+        var placed: [ETALabelPlacement] = []
         let selectedCoord = Self.midpoint(of: selected.route.polyline)
-        placed.append((selected, selectedCoord, true))
+        placed.append(ETALabelPlacement(option: selected, coordinate: selectedCoord, isSelected: true))
 
         let candidateFractions: [Double] = [0.5, 0.35, 0.65, 0.25, 0.75]
         for alt in alternativeRouteOptions {
@@ -636,7 +644,7 @@ final class NavigationCoordinator: ObservableObject {
                 }
             }
             if let chosen {
-                placed.append((alt, chosen, false))
+                placed.append(ETALabelPlacement(option: alt, coordinate: chosen, isSelected: false))
             }
         }
         return placed

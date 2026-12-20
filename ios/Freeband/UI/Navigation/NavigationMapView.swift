@@ -69,10 +69,7 @@ struct NavigationMapView: View {
                             .stroke(PlaceDetailTheme.brightTeal, lineWidth: 7)
                     }
                     // Collision-checked ETA labels (selected route always wins; overlapping alternate label is hidden)
-                    ForEach(
-                        nav.computeETALabelPlacements(visibleSpan: searchModel.currentRegion?.span),
-                        id: \.option.id
-                    ) { placement in
+                    ForEach(nav.computeETALabelPlacements(visibleSpan: searchModel.currentRegion?.span)) { placement in
                         Annotation("", coordinate: placement.coordinate, anchor: .center) {
                             RouteETALabel(
                                 durationText: NavigationCoordinator.formatDuration(placement.option.route.expectedTravelTime),
