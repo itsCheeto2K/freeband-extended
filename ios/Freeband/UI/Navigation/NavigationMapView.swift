@@ -8,11 +8,20 @@ struct NavigationMapView: View {
     @EnvironmentObject private var router: AppRouter
     @StateObject private var location = NavigationLocationManager()
     @StateObject private var searchModel = MapSearchModel()
+    @StateObject private var preferences = MapPreferences()
 
     @State private var position: MapCameraPosition = .userLocation(fallback: .automatic)
     @State private var isSearchPresented = false
     @State private var searchFromVoice = false
     @State private var isNavigating = false
+    @State private var isLayersPresented = false
+    @State private var isSavedPlacesPresented = false
+    @State private var currentCamera: MapCamera?
+    @State private var cameraHeading: Double = 0
+    @State private var lookAroundScene: MKLookAroundScene?
+    @State private var isLookAroundPresented = false
+    @State private var isLookAroundLoading = false
+    @State private var lookAroundMessage: String?
 
     private let overlayAnimation = Animation.easeInOut(duration: 0.25)
 
@@ -31,16 +40,41 @@ struct NavigationMapView: View {
                     .tag(place)
                 }
             }
-            .mapStyle(.standard(elevation: .realistic))
+            .mapStyle(preferences.mapStyle)
             .mapControls {
-                MapUserLocationButton()
-                MapCompass()
                 MapScaleView()
+            }
+            .onMapCameraChange(frequency: .continuous) { context in
+                currentCamera = context.camera
+                cameraHeading = context.camera.heading
             }
             .onMapCameraChange(frequency: .onEnd) { context in
                 searchModel.currentRegion = context.region
+                currentCamera = context.camera
+                cameraHeading = context.camera.heading
             }
             .ignoresSafeArea(edges: .top)
+
+            // Two right-edge floating control groups matching the prototype:
+            // Top: Map Layers + Compass | Bottom: Saved Places + Recenter GPS
+            if !isSearchPresented {
+                MapControlsOverlay(
+                    topOffset: isNavigating ? 78 : 114,
+                    bottomOffset: (!isNavigating && searchModel.selectedPlace != nil) ? 148 : 16,
+                    cameraHeading: cameraHeading,
+                    showTopGroup: true,
+                    showBottomGroup: true,
+                    showLayers: !isNavigating,
+                    onTapLayers: {
+                        lookAroundMessage = nil
+                        isLayersPresented = true
+                    },
+                    onTapCompass: resetCompassHeading,
+                    onTapSaved: { isSavedPlacesPresented = true },
+                    onTapRecenter: recenterOnUser
+                )
+                .transition(.opacity)
+            }
 
             // Floating Search Bar + Quick Category Chips (hidden while navigating or when SearchOverlay is open)
             if !isNavigating && !isSearchPresented {
@@ -119,6 +153,36 @@ struct NavigationMapView: View {
         .animation(overlayAnimation, value: isSearchPresented)
         .animation(overlayAnimation, value: isNavigating)
         .animation(overlayAnimation, value: searchModel.selectedPlace)
+        .sheet(isPresented: $isLayersPresented) {
+            MapLayersSheet(
+                preferences: preferences,
+                isLookAroundLoading: isLookAroundLoading,
+                lookAroundMessage: lookAroundMessage,
+                onTapLookAround: requestLookAround,
+                onClose: { isLayersPresented = false }
+            )
+        }
+        .sheet(isPresented: $isSavedPlacesPresented) {
+            SavedPlacesSheet(
+                searchModel: searchModel,
+                userLocation: location.lastLocation,
+                onSelectPlace: { place in
+                    isSavedPlacesPresented = false
+                    searchModel.selectStoredPlace(place)
+                    focusCamera(on: place.coordinate, spanDelta: 0.012)
+                },
+                onNavigateToPlace: { place in
+                    isSavedPlacesPresented = false
+                    searchModel.selectStoredPlace(place)
+                    withAnimation(overlayAnimation) {
+                        isNavigating = true
+                    }
+                    focusCamera(on: place.coordinate, spanDelta: 0.008)
+                },
+                onClose: { isSavedPlacesPresented = false }
+            )
+        }
+        .lookAroundViewer(isPresented: $isLookAroundPresented, initialScene: lookAroundScene)
         .onAppear {
             location.start()
         }
@@ -316,12 +380,55 @@ struct NavigationMapView: View {
             )
         }
     }
+
+    private func recenterOnUser() {
+        withAnimation(overlayAnimation) {
+            position = .userLocation(fallback: .automatic)
+        }
+    }
+
+    private func resetCompassHeading() {
+        guard let camera = currentCamera else { return }
+        var northUp = camera
+        northUp.heading = 0
+        withAnimation(overlayAnimation) {
+            position = .camera(northUp)
+        }
+    }
+
+    private func requestLookAround() {
+        let coordinate = searchModel.selectedPlace?.coordinate ?? searchModel.currentRegion?.center
+        guard let coordinate else {
+            lookAroundMessage = "Di chuyển bản đồ tới một khu vực để thử Xem phố."
+            return
+        }
+        isLookAroundLoading = true
+        lookAroundMessage = nil
+        Task {
+            let request = MKLookAroundSceneRequest(coordinate: coordinate)
+            do {
+                if let scene = try await request.scene {
+                    isLookAroundLoading = false
+                    lookAroundScene = scene
+                    isLayersPresented = false
+                    isLookAroundPresented = true
+                } else {
+                    isLookAroundLoading = false
+                    lookAroundMessage = "Apple chưa có dữ liệu Xem phố tại khu vực này."
+                }
+            } catch {
+                isLookAroundLoading = false
+                lookAroundMessage = "Không thể tải Xem phố tại khu vực này."
+            }
+        }
+    }
 }
 
 /// Manages When-In-Use GPS updates for the Navigation map tab.
 @MainActor
 private final class NavigationLocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published private(set) var authorizationStatus: CLAuthorizationStatus
+    @Published private(set) var lastLocation: CLLocation?
 
     private let manager = CLLocationManager()
     private var isActive = false
@@ -365,6 +472,13 @@ private final class NavigationLocationManager: NSObject, ObservableObject, CLLoc
             } else {
                 self.manager.stopUpdatingLocation()
             }
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let latest = locations.last else { return }
+        Task { @MainActor in
+            self.lastLocation = latest
         }
     }
 }

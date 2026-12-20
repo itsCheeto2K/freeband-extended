@@ -84,26 +84,59 @@ enum MapQuickCategory: String, CaseIterable, Identifiable {
     }
 }
 
+enum SavedPlaceLabel: String, Codable, CaseIterable, Identifiable {
+    case home
+    case work
+    case favorite
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .home: return "Nhà"
+        case .work: return "Nơi làm việc"
+        case .favorite: return "Yêu thích"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .home: return "house.fill"
+        case .work: return "briefcase.fill"
+        case .favorite: return "bookmark.fill"
+        }
+    }
+}
+
 struct StoredPlace: Codable, Identifiable, Equatable {
     var id: String
     var name: String
     var subtitle: String
     var latitude: Double
     var longitude: Double
+    var label: SavedPlaceLabel
 
     var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
     }
 
-    init(id: String = UUID().uuidString, name: String, subtitle: String, latitude: Double, longitude: Double) {
+    init(
+        id: String = UUID().uuidString,
+        name: String,
+        subtitle: String,
+        latitude: Double,
+        longitude: Double,
+        label: SavedPlaceLabel = .favorite
+    ) {
         self.id = id
         self.name = name
         self.subtitle = subtitle
         self.latitude = latitude
         self.longitude = longitude
+        self.label = label
     }
 
-    init(mapItem: MKMapItem) {
+    init(mapItem: MKMapItem, label: SavedPlaceLabel = .favorite) {
         let coord = mapItem.placemark.coordinate
         let title = mapItem.name ?? mapItem.placemark.title ?? "Địa điểm"
         let detail = mapItem.placemark.title ?? ""
@@ -112,6 +145,18 @@ struct StoredPlace: Codable, Identifiable, Equatable {
         self.subtitle = detail
         self.latitude = coord.latitude
         self.longitude = coord.longitude
+        self.label = label
+    }
+
+    // Backward-compatible decoding for places saved before `label` existed.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        subtitle = try container.decode(String.self, forKey: .subtitle)
+        latitude = try container.decode(Double.self, forKey: .latitude)
+        longitude = try container.decode(Double.self, forKey: .longitude)
+        label = try container.decodeIfPresent(SavedPlaceLabel.self, forKey: .label) ?? .favorite
     }
 }
 
@@ -275,6 +320,30 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
         } else {
             savedPlaces.insert(place.asStoredPlace, at: 0)
         }
+        savePlaces()
+    }
+
+    func updateSavedPlace(id: String, name: String, label: SavedPlaceLabel) {
+        guard let index = savedPlaces.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            savedPlaces[index].name = trimmed
+        }
+        // Only one place should hold pinned Home or Work at a time.
+        if label == .home || label == .work {
+            for i in savedPlaces.indices where i != index && savedPlaces[i].label == label {
+                savedPlaces[i].label = .favorite
+            }
+        }
+        savedPlaces[index].label = label
+        if let current = selectedPlace, current.id == id {
+            selectedPlace = MapPlaceResult(stored: savedPlaces[index])
+        }
+        savePlaces()
+    }
+
+    func removeSavedPlace(id: String) {
+        savedPlaces.removeAll { $0.id == id }
         savePlaces()
     }
 
