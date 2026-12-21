@@ -51,7 +51,6 @@ private struct BandPage: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var link: BandLink
     @EnvironmentObject private var router: AppRouter
-    @State private var notifying = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage(AppModel.stayConnectedKey) private var stayConnected = false
 
@@ -94,26 +93,7 @@ private struct BandPage: View {
                 }
                 BandContextCard(band: band)
 
-                QuickActionRow {
-                    QuickActionButton(title: String(localized: "Sync"), systemImage: "arrow.triangle.2.circlepath",
-                                      isBusy: BandPresentation.isSyncing(link, band)) { model.start(band, .sync) }
-                        .disabled(link.phase.isBusy)
-                    if band.supportsFind {
-                        QuickActionButton(title: String(localized: "Find"), systemImage: "dot.radiowaves.left.and.right",
-                                          isOn: router.isFinding) {
-                            if router.isFinding { router.stopFinding(band, model: model) } else { router.find(band, model: model) }
-                        }
-                    }
-                    QuickActionButton(title: String(localized: "Notify"), systemImage: "text.bubble") { notifying = true }
-                    QuickActionButton(title: String(localized: "Live HR"), systemImage: "heart",
-                                      isOn: BandPresentation.isLive(link, band)) { router.startLive(band, model: model) }
-                }
-
                 ListCard {
-                    NavigationLink(value: Route.monitoring(band.id)) {
-                        ListRow(title: String(localized: "Health monitoring"), systemImage: "heart.text.square")
-                    }
-                    .buttonStyle(.fbRow)
                     NavigationLink(value: Route.bandOptions(band.id)) {
                         ListRow(title: String(localized: "Connection and data"),
                                 value: stayConnected ? String(localized: "Stays connected") : nil, systemImage: "link")
@@ -135,12 +115,9 @@ private struct BandPage: View {
             }
             .padding(.horizontal, FBSpace.gutter)
             .padding(.bottom, FBSpace.xl)
-            .animation(FBMotion.standard, value: router.isFinding)
         }
         .fbScreen()
-        .refreshable { await model.syncAndWait(band) }
         .toolbar(.hidden, for: .navigationBar)
-        .sheet(isPresented: $notifying) { NotifySheet(band: band) }
     }
 
     /// "Band 10 Pro ⌄" in the top corner when there is more than one band.

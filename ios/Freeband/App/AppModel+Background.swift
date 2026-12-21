@@ -59,14 +59,10 @@ extension AppModel {
             .store(in: &watchers)
     }
 
-    /// Syncs the selected band if its last complete sync is old. Returns when the session ended.
+    /// Health/activity background sync is intentionally disabled so the BLE link stays free
+    /// for active navigation turn alerts on Redmi Watch 5 Active.
     func backgroundSync(_ reason: String, now: Date = Date()) async {
-        guard !isDemo, UserDefaults.standard.bool(forKey: "onboarded"), let band = selectedBand(), !link.phase.isBusy else { return }
-        guard Self.backgroundSyncDue(lastSync: band.lastSyncAt, lastAttempt: lastBackgroundSync, now: now) else { return }
-        lastBackgroundSync = now
-        link.note("background sync: \(reason)")
-        start(band, .sync)
-        await finishInBackground()
+        return
     }
 
     /// The morning summary: once a day, the first time a sync that ran in the background brings
