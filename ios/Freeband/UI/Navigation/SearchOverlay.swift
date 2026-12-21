@@ -397,6 +397,34 @@ struct SearchOverlay: View {
         let trimmed = searchModel.query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         isFocused = false
+
+        // Prioritize official Open Location Code (Plus Code) parsing over normal address search
+        if let plusCodeInput = OpenLocationCode.extractComponents(from: trimmed) {
+            isResolvingLink = true
+            linkImportError = nil
+            let region = searchModel.currentRegion
+            Task {
+                let result = await urlResolver.resolvePlusCode(
+                    plusCodeInput,
+                    original: trimmed,
+                    resolvedURL: nil,
+                    near: region
+                )
+                await MainActor.run {
+                    isResolvingLink = false
+                    if result.status == .resolved, let onImportGoogleMaps {
+                        onImportGoogleMaps(result)
+                    } else if result.status == .resolved, let place = result.asCustomMapPlace {
+                        onSelectResult(place)
+                        onClose()
+                    } else {
+                        linkImportError = result.errorMessage ?? "Không thể giải mã Plus Code này."
+                    }
+                }
+            }
+            return
+        }
+
         searchModel.search(query: trimmed) {
             onSelectResult(searchModel.selectedPlace)
             onClose()

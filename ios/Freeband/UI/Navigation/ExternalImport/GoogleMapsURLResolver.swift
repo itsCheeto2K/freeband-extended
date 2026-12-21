@@ -85,8 +85,14 @@ final class GoogleMapsURLResolver {
         return host.hasPrefix("maps.google.")
     }
 
-    /// Full async resolution pipeline: extract → validate → follow short URL redirects → parse → geocode fallback.
+    /// Full async resolution pipeline: Plus Code priority → URL extract → validate → redirects → parse → geocode fallback.
     func resolve(input: String, near region: MKCoordinateRegion? = nil) async -> ExternalLocationImport {
+        // Priority 1: Direct Plus Code input (e.g. "GRCF+MJV, QLN2, Tháp Mười, Đồng Tháp, Việt Nam")
+        if Self.extractFirstURL(from: input) == nil,
+           let plusCodeInput = OpenLocationCode.extractComponents(from: input) {
+            return await resolvePlusCode(plusCodeInput, original: input, resolvedURL: nil, near: region)
+        }
+
         guard let initialURL = Self.extractFirstURL(from: input) else {
             return makeUnsupported(original: input, message: ResolverError.noURLFound.localizedDescription)
         }
@@ -109,6 +115,20 @@ final class GoogleMapsURLResolver {
         }
 
         var parsed = Self.parseGoogleMapsURL(original: initialURL, resolved: resolvedURL)
+
+        // Priority 2: Plus Code embedded inside Google Maps URL query or place name
+        if parsed.importType != .directions && !parsed.hasTrustedCoordinate {
+            let candidateText = parsed.placeName ?? parsed.formattedAddress
+            if let text = candidateText,
+               let plusCodeInput = OpenLocationCode.extractComponents(from: text) {
+                return await resolvePlusCode(
+                    plusCodeInput,
+                    original: initialURL.absoluteString,
+                    resolvedURL: resolvedURL.absoluteString,
+                    near: region
+                )
+            }
+        }
 
         // If URL gave a place name/address without trustworthy pin coordinates, try MKLocalSearch
         if parsed.importType != .directions && !parsed.hasTrustedCoordinate {
@@ -493,6 +513,98 @@ final class GoogleMapsURLResolver {
         } catch {
             return nil
         }
+    }
+
+    /// Resolves a Full or Short Open Location Code (Plus Code).
+    /// Always returns the decoded center coordinate — never the street/locality geocoded coordinate,
+    /// and never silently falls back to normal address search on failure.
+    func resolvePlusCode(
+        _ parsed: PlusCodeInput,
+        original: String,
+        resolvedURL: String?,
+        near region: MKCoordinateRegion?
+    ) async -> ExternalLocationImport {
+        let fullCode: String
+        let provenance: CoordinateProvenance
+
+        if OpenLocationCode.isFull(parsed.code) {
+            fullCode = parsed.code.uppercased()
+            provenance = .explicitCoordinate
+        } else if OpenLocationCode.isShort(parsed.code) {
+            let referenceCoord: CLLocationCoordinate2D?
+            if let locality = parsed.referenceLocality, !locality.isEmpty {
+                // Use reference locality ONLY (street like QLN2 is intentionally dropped)
+                if let localityItem = await geocodeBestMatch(query: locality, near: region) {
+                    referenceCoord = localityItem.placemark.coordinate
+                } else {
+                    referenceCoord = nil
+                }
+            } else {
+                referenceCoord = region?.center
+            }
+
+            guard let ref = referenceCoord,
+                  let recovered = OpenLocationCode.recoverNearest(
+                    shortCode: parsed.code,
+                    referenceLatitude: ref.latitude,
+                    referenceLongitude: ref.longitude
+                  ) else {
+                return makeFailed(
+                    original: original,
+                    resolved: resolvedURL,
+                    message: "Không thể khôi phục Plus Code ngắn \"\(parsed.code)\". Vui lòng thêm tên khu vực (ví dụ: Tháp Mười, Đồng Tháp)."
+                )
+            }
+            fullCode = recovered
+            provenance = .explicitCoordinate
+        } else {
+            return makeFailed(
+                original: original,
+                resolved: resolvedURL,
+                message: "Plus Code không hợp lệ: \"\(parsed.code)\"."
+            )
+        }
+
+        guard let area = OpenLocationCode.decode(fullCode) else {
+            return makeFailed(
+                original: original,
+                resolved: resolvedURL,
+                message: "Không thể giải mã Plus Code \"\(fullCode)\"."
+            )
+        }
+
+        let center = area.centerCoordinate
+        let displaySubtitle = [parsed.street, parsed.referenceLocality]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: ", ")
+
+        let id = ExternalLocationImport.makeStableID(
+            resolvedURL: resolvedURL ?? fullCode,
+            lat: center.latitude,
+            lon: center.longitude,
+            name: parsed.code
+        )
+
+        return ExternalLocationImport(
+            id: id,
+            sourceProvider: "Plus Code · \(fullCode)",
+            originalURL: original,
+            resolvedURL: resolvedURL,
+            importType: .coordinate,
+            placeName: parsed.code,
+            formattedAddress: displaySubtitle.isEmpty ? fullCode : displaySubtitle,
+            latitude: center.latitude,
+            longitude: center.longitude,
+            origin: nil,
+            destination: nil,
+            waypoints: [],
+            travelMode: nil,
+            coordinateProvenance: provenance,
+            status: .resolved,
+            errorMessage: nil,
+            importedAt: Date()
+        )
     }
 
     private func makeUnsupported(original: String, message: String) -> ExternalLocationImport {
