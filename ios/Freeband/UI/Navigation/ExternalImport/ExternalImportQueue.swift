@@ -12,14 +12,14 @@ final class ExternalImportQueue {
     private var fileURL: URL {
         let fm = FileManager.default
         let base: URL
-        if let groupURL = fm.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) {
+        if let groupURL = fm.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) {
             base = groupURL
         } else {
             base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? fm.temporaryDirectory
         }
         try? fm.createDirectory(at: base, withIntermediateDirectories: true)
-        return base.appendingPathComponent(fileName)
+        return base.appendingPathComponent(Self.fileName)
     }
 
     func enqueue(_ item: ExternalLocationImport) {
