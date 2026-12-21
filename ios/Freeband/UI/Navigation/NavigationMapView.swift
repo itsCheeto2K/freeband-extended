@@ -65,25 +65,25 @@ struct NavigationMapView: View {
                         .stroke(Color(hex: 0x4285F4).opacity(0.32), lineWidth: 1)
                 }
 
-                // Route Preview polylines (stable NormalizedRoute ID; selected rendered once, alternates separate)
+                // Route Preview polylines (stable RouteOption ID; selected rendered once, alternates separate)
                 if nav.mode == .routePreview {
-                    ForEach(nav.alternativeRoutes) { route in
-                        MapPolyline(route.polyline)
+                    ForEach(nav.alternativeRouteOptions) { option in
+                        MapPolyline(option.route.polyline)
                             .stroke(Color(hex: 0x2C5F8A).opacity(0.55), lineWidth: 5)
                     }
-                    if let selected = nav.selectedRoute {
-                        MapPolyline(selected.polyline)
+                    if let selected = nav.selectedRouteOption {
+                        MapPolyline(selected.route.polyline)
                             .stroke(PlaceDetailTheme.brightTeal, lineWidth: 7)
                     }
                     // Collision-checked ETA labels (selected route always wins; overlapping alternate label is hidden)
                     ForEach(nav.computeETALabelPlacements(visibleSpan: searchModel.currentRegion?.span)) { placement in
                         Annotation("", coordinate: placement.coordinate, anchor: .center) {
                             RouteETALabel(
-                                durationText: NavigationCoordinator.formatDuration(placement.route.expectedTravelTime),
+                                durationText: NavigationCoordinator.formatDuration(placement.option.route.expectedTravelTime),
                                 isSelected: placement.isSelected
                             ) {
                                 withAnimation(overlayAnimation) {
-                                    nav.selectRoute(id: placement.route.id)
+                                    nav.selectRoute(id: placement.option.id)
                                 }
                             }
                         }

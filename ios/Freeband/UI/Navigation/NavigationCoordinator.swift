@@ -14,10 +14,42 @@ enum NavigationMode: Equatable {
 
 /// Placement result for a route ETA pill after collision checking.
 struct ETALabelPlacement: Identifiable {
-    let route: NormalizedRoute
+    let option: RouteOption
     let coordinate: CLLocationCoordinate2D
     let isSelected: Bool
-    var id: String { route.id }
+    var id: String { option.id }
+}
+
+/// Stable wrapper around `MKRoute` so SwiftUI `ForEach` never relies on fragile array offsets.
+struct RouteOption: Identifiable {
+    let id: String
+    let route: MKRoute
+    let polylinePoints: [CLLocationCoordinate2D]
+
+    init(route: MKRoute) {
+        let start = route.polyline.pointCount > 0 ? route.polyline.points()[0].coordinate : CLLocationCoordinate2D()
+        let mid = NavigationCoordinator.midpoint(of: route.polyline)
+        let end = route.polyline.pointCount > 0 ? route.polyline.points()[route.polyline.pointCount - 1].coordinate : CLLocationCoordinate2D()
+        self.id = String(
+            format: "%.0f-%.0f-%.4f,%.4f-%.4f,%.4f-%.4f,%.4f",
+            route.distance, route.expectedTravelTime,
+            start.latitude, start.longitude,
+            mid.latitude, mid.longitude,
+            end.latitude, end.longitude
+        )
+        self.route = route
+        self.polylinePoints = Self.samplePoints(from: route.polyline, count: 9)
+    }
+
+    private static func samplePoints(from polyline: MKPolyline, count: Int) -> [CLLocationCoordinate2D] {
+        let total = polyline.pointCount
+        guard total > 0 else { return [] }
+        let pts = polyline.points()
+        return (0..<count).map { i in
+            let idx = min(total - 1, Int(Double(i) / Double(max(count - 1, 1)) * Double(total - 1)))
+            return pts[idx].coordinate
+        }
+    }
 }
 
 struct SavedTrip: Codable, Identifiable, Equatable {
@@ -30,9 +62,8 @@ struct SavedTrip: Codable, Identifiable, Equatable {
 }
 
 /// Unified coordinator managing Route Preview (Flow A), Direct Start (Flow B),
-/// Active Navigation session, GPS progress tracking along geometry, auto-reroute
-/// (preserving provider & motorcycle profile with zero fallback to automobile),
-/// and deduplicated Redmi Watch 5 Active alerts.
+/// Active Navigation session, GPS progress tracking, auto-reroute, and deduplicated
+/// smartwatch notifications on Redmi Watch 5 Active (via existing `AppModel.notify`).
 @MainActor
 final class NavigationCoordinator: ObservableObject {
     @Published var mode: NavigationMode = .exploring
@@ -50,14 +81,14 @@ final class NavigationCoordinator: ObservableObject {
         willSet { objectWillChange.send() }
     }
 
-    @Published private(set) var routeOptions: [NormalizedRoute] = []
+    @Published private(set) var routeOptions: [RouteOption] = []
     @Published var selectedRouteID: String?
     @Published private(set) var isLoadingRoutes = false
     @Published var routeError: String?
     @Published private(set) var modeETAs: [PlaceTransportMode: String] = [:]
 
     // Active navigation progress
-    @Published private(set) var activeRoute: NormalizedRoute?
+    @Published private(set) var activeRoute: MKRoute?
     @Published private(set) var currentStepIndex: Int = 0
     @Published private(set) var distanceToNextTurn: CLLocationDistance = 0
     @Published private(set) var remainingDistance: CLLocationDistance = 0
@@ -70,9 +101,6 @@ final class NavigationCoordinator: ObservableObject {
 
     /// Speed-compensated, emoji-free watch alert engine for Redmi Watch 5 Active.
     let alertEngine = WatchNavigationAlertEngine()
-
-    private let appleProvider = AppleRoutingProvider()
-    private let valhallaProvider = ValhallaRoutingProvider()
 
     private var routeTask: Task<Void, Never>?
     private var rerouteTask: Task<Void, Never>?
@@ -93,32 +121,36 @@ final class NavigationCoordinator: ObservableObject {
         }
     }
 
-    var selectedRoute: NormalizedRoute? {
+    var selectedRouteOption: RouteOption? {
         if let id = selectedRouteID, let match = routeOptions.first(where: { $0.id == id }) {
             return match
         }
         return routeOptions.first
     }
 
-    var alternativeRoutes: [NormalizedRoute] {
-        guard let selectedID = selectedRoute?.id else { return [] }
+    var selectedRoute: MKRoute? {
+        selectedRouteOption?.route
+    }
+
+    var alternativeRouteOptions: [RouteOption] {
+        guard let selectedID = selectedRouteOption?.id else { return [] }
         return routeOptions.filter { $0.id != selectedID }
     }
 
     var isSelectedRouteRecommended: Bool {
-        selectedRoute?.id == routeOptions.first?.id
+        selectedRouteOption?.id == routeOptions.first?.id
     }
 
-    var currentManeuver: NormalizedManeuver? {
-        guard let maneuvers = activeRoute?.maneuvers, maneuvers.indices.contains(currentStepIndex) else { return nil }
-        return maneuvers[currentStepIndex]
+    var currentStep: MKRoute.Step? {
+        guard let steps = activeRoute?.steps, steps.indices.contains(currentStepIndex) else { return nil }
+        return steps[currentStepIndex]
     }
 
-    var nextManeuver: NormalizedManeuver? {
-        guard let maneuvers = activeRoute?.maneuvers else { return nil }
+    var nextStep: MKRoute.Step? {
+        guard let steps = activeRoute?.steps else { return nil }
         let idx = currentStepIndex + 1
-        guard maneuvers.indices.contains(idx) else { return nil }
-        return maneuvers[idx]
+        guard steps.indices.contains(idx) else { return nil }
+        return steps[idx]
     }
 
     var isCurrentTripSaved: Bool {
@@ -132,10 +164,6 @@ final class NavigationCoordinator: ObservableObject {
 
     init() {
         loadSavedTrips()
-    }
-
-    private func provider(for mode: PlaceTransportMode) -> RoutingProvider {
-        mode == .motorcycle ? valhallaProvider : appleProvider
     }
 
     // MARK: - Flow A: Route Preview
@@ -213,15 +241,13 @@ final class NavigationCoordinator: ObservableObject {
         guard let originCoord = customOrigin?.coordinate ?? userLocation?.coordinate else {
             routeOptions = []
             selectedRouteID = nil
-            routeError = RoutingError.noGPS.localizedDescription
+            routeError = "Cần vị trí GPS hợp lệ để tính tuyến đường."
             isLoadingRoutes = false
             return
         }
 
         let currentMode = transportMode
-        let activeProvider = provider(for: currentMode)
-        let tolls = avoidTolls
-        let highways = avoidHighways
+        let request = makeRequest(origin: originCoord, destination: dest.coordinate, mode: currentMode, alternates: true)
 
         isLoadingRoutes = true
         routeError = nil
@@ -229,90 +255,75 @@ final class NavigationCoordinator: ObservableObject {
         routeTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let routes = try await activeProvider.calculateRoutes(
-                    from: originCoord,
-                    to: dest.coordinate,
-                    mode: currentMode,
-                    avoidTolls: tolls,
-                    avoidHighways: highways,
-                    alternates: true
-                )
+                let response = try await MKDirections(request: request).calculate()
                 guard !Task.isCancelled else { return }
                 self.isLoadingRoutes = false
-                let deduped = Self.deduplicateRoutes(routes)
+                let sorted = response.routes.sorted { $0.expectedTravelTime < $1.expectedTravelTime }
+                let deduped = Self.deduplicateRoutes(sorted.map(RouteOption.init))
                 self.routeOptions = deduped
                 self.selectedRouteID = deduped.first?.id
-                if let fastest = deduped.first {
+                if let fastest = deduped.first?.route {
                     self.modeETAs[currentMode] = Self.formatDuration(fastest.expectedTravelTime)
                 } else {
-                    self.routeError = RoutingError.noRouteFound.localizedDescription
+                    self.routeError = "Không tìm thấy tuyến đường khả dụng."
                 }
             } catch {
                 guard !Task.isCancelled else { return }
                 self.isLoadingRoutes = false
                 self.routeOptions = []
                 self.selectedRouteID = nil
-                // Never silently fall back from motorcycle to automobile routing
-                self.routeError = error.localizedDescription
+                self.routeError = "Không thể tính tuyến đường cho phương tiện này."
             }
         }
     }
 
     // MARK: - Flow A & B: Unified Active Navigation Start
 
+    /// Flow A: starts navigation using the exact route selected in Route Preview (no recalculation).
     func startNavigationFromPreview(band: Band?, model: AppModel) {
         guard let route = selectedRoute else {
-            routeError = RoutingError.noRouteFound.localizedDescription
+            routeError = "Chưa có tuyến đường để bắt đầu."
             return
         }
         beginSession(with: route, band: band, model: model)
     }
 
+    /// Flow B: skips Route Preview, computes the recommended route, and starts Active Navigation.
     func startDirectNavigation(destination: MapPlaceResult, userLocation: CLLocation?, band: Band?, model: AppModel) {
         routeTask?.cancel()
         self.destination = destination
         self.customOrigin = nil
 
         guard let originCoord = userLocation?.coordinate else {
-            self.routeError = RoutingError.noGPS.localizedDescription
+            self.routeError = "Chưa có vị trí GPS hợp lệ để bắt đầu dẫn đường."
             return
         }
-
-        let currentMode = transportMode
-        let activeProvider = provider(for: currentMode)
-        let tolls = avoidTolls
-        let highways = avoidHighways
 
         mode = .calculatingRoute
         routeError = nil
         isLoadingRoutes = true
 
+        let request = makeRequest(origin: originCoord, destination: destination.coordinate, mode: transportMode, alternates: false)
         routeTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let routes = try await activeProvider.calculateRoutes(
-                    from: originCoord,
-                    to: destination.coordinate,
-                    mode: currentMode,
-                    avoidTolls: tolls,
-                    avoidHighways: highways,
-                    alternates: false
-                )
+                let response = try await MKDirections(request: request).calculate()
                 guard !Task.isCancelled else { return }
                 self.isLoadingRoutes = false
-                guard let route = routes.first else {
+                guard let route = response.routes.first else {
                     self.mode = .placeDetail
-                    self.routeError = RoutingError.noRouteFound.localizedDescription
+                    self.routeError = "Không tìm thấy tuyến đường đến địa điểm này."
                     return
                 }
-                self.routeOptions = [route]
-                self.selectedRouteID = route.id
+                let option = RouteOption(route: route)
+                self.routeOptions = [option]
+                self.selectedRouteID = option.id
                 self.beginSession(with: route, band: band, model: model)
             } catch {
                 guard !Task.isCancelled else { return }
                 self.isLoadingRoutes = false
                 self.mode = .placeDetail
-                self.routeError = error.localizedDescription
+                self.routeError = "Không thể tính tuyến đường. Vui lòng thử lại."
             }
         }
     }
@@ -323,6 +334,7 @@ final class NavigationCoordinator: ObservableObject {
         guard mode == .activeNavigation, let route = activeRoute else { return }
         guard userLocation.horizontalAccuracy >= 0, userLocation.horizontalAccuracy <= 100 else { return }
 
+        // Check arrival at destination
         if let dest = destination {
             let destLoc = CLLocation(latitude: dest.coordinate.latitude, longitude: dest.coordinate.longitude)
             let distToDest = userLocation.distance(from: destLoc)
@@ -349,37 +361,37 @@ final class NavigationCoordinator: ObservableObject {
             }
         }
 
-        // Compute remaining distance directly from live GPS to maneuver end coordinate (never maneuver.length)
-        let maneuvers = route.maneuvers
-        if !maneuvers.isEmpty {
-            let clamped = min(currentStepIndex, maneuvers.count - 1)
-            let current = maneuvers[clamped]
-            let endLoc = CLLocation(latitude: current.endCoordinate.latitude, longitude: current.endCoordinate.longitude)
-            let distToTurn = userLocation.distance(from: endLoc)
-            distanceToNextTurn = distToTurn
+        // Advance maneuvers along steps and fire speed-compensated Redmi Watch 5 Active alerts
+        let steps = route.steps.filter { !$0.instructions.isEmpty }
+        if !steps.isEmpty {
+            let clamped = min(currentStepIndex, steps.count - 1)
+            let step = steps[clamped]
+            let stepEnd = Self.coordinate(atEndOf: step.polyline)
+            let distToStepEnd = userLocation.distance(from: CLLocation(latitude: stepEnd.latitude, longitude: stepEnd.longitude))
+            distanceToNextTurn = distToStepEnd
 
-            if distToTurn < Self.stepAdvanceMeters && clamped + 1 < maneuvers.count {
+            if distToStepEnd < Self.stepAdvanceMeters && clamped + 1 < steps.count {
                 currentStepIndex = clamped + 1
             }
 
-            let activeIdx = min(currentStepIndex, maneuvers.count - 1)
-            let active = maneuvers[activeIdx]
+            let activeIdx = min(currentStepIndex, steps.count - 1)
+            let active = steps[activeIdx]
             if let alert = alertEngine.evaluateTurn(
                 stepIndex: activeIdx,
-                rawInstruction: active.instruction,
-                distanceMeters: distToTurn,
+                rawInstruction: active.instructions,
+                distanceMeters: distToStepEnd,
                 speedMetersPerSecond: userLocation.speed
             ) {
                 sendWatchAlert(key: alert.key, title: alert.title, body: alert.body, band: band, model: model)
             }
         }
 
-        // Off-route detection
+        // Estimate remaining distance & time proportionally from route polyline distance
         let closestDist = Self.minimumDistance(from: userLocation.coordinate, to: route.polyline)
         if closestDist > Self.offRouteThresholdMeters {
             offRouteCount += 1
             if offRouteCount >= 3 && !isRerouting {
-                triggerReroute(from: userLocation, routeMode: route.transportMode, band: band, model: model)
+                triggerReroute(from: userLocation, band: band, model: model)
             }
         } else {
             offRouteCount = 0
@@ -387,8 +399,8 @@ final class NavigationCoordinator: ObservableObject {
 
         if let dest = destination {
             let directRemaining = userLocation.distance(from: CLLocation(latitude: dest.coordinate.latitude, longitude: dest.coordinate.longitude))
-            remainingDistance = max(directRemaining, min(remainingDistance > 0 ? remainingDistance : route.distanceMeters, route.distanceMeters))
-            let ratio = route.distanceMeters > 0 ? min(remainingDistance / route.distanceMeters, 1.0) : 0
+            remainingDistance = max(directRemaining, min(remainingDistance > 0 ? remainingDistance : route.distance, route.distance))
+            let ratio = route.distance > 0 ? min(remainingDistance / route.distance, 1.0) : 0
             remainingTime = route.expectedTravelTime * ratio
         }
     }
@@ -448,12 +460,12 @@ final class NavigationCoordinator: ObservableObject {
 
     // MARK: - Private Helpers
 
-    private func beginSession(with route: NormalizedRoute, band: Band?, model: AppModel) {
+    private func beginSession(with route: MKRoute, band: Band?, model: AppModel) {
         activeRoute = route
         currentStepIndex = 0
-        remainingDistance = route.distanceMeters
+        remainingDistance = route.distance
         remainingTime = route.expectedTravelTime
-        distanceToNextTurn = route.maneuvers.first?.distanceMeters ?? route.distanceMeters
+        distanceToNextTurn = route.steps.first(where: { !$0.instructions.isEmpty })?.distance ?? route.distance
         isRerouting = false
         offRouteCount = 0
         lastAlertKey = nil
@@ -461,7 +473,7 @@ final class NavigationCoordinator: ObservableObject {
         mode = .activeNavigation
 
         let startMsg = WatchNotificationFormatter.formatEvent(
-            key: "start-\(route.id)",
+            key: "start-\(route.distance)",
             line1: Self.formatDuration(route.expectedTravelTime),
             line2: "Bắt đầu đi",
             line3: destination?.name ?? "Điểm đến"
@@ -469,36 +481,29 @@ final class NavigationCoordinator: ObservableObject {
         sendWatchAlert(key: startMsg.key, title: startMsg.title, body: startMsg.body, band: band, model: model)
     }
 
-    /// Rerouting strictly keeps the exact same provider & transport mode (never falls back to automobile).
-    private func triggerReroute(from userLocation: CLLocation, routeMode: PlaceTransportMode, band: Band?, model: AppModel) {
+    private func triggerReroute(from userLocation: CLLocation, band: Band?, model: AppModel) {
         guard let dest = destination else { return }
         isRerouting = true
-        let activeProvider = provider(for: routeMode)
-        let offMsg = WatchNotificationFormatter.formatEvent(
+        sendWatchAlert(
             key: "offroute-\(Int(Date().timeIntervalSince1970 / 30))",
-            line1: "Đi sai đường",
-            line2: "Đang tính lại"
+            title: "Đi sai đường",
+            body: "Đang tính lại tuyến đường...",
+            band: band,
+            model: model
         )
-        sendWatchAlert(key: offMsg.key, title: offMsg.title, body: offMsg.body, band: band, model: model)
 
         rerouteTask?.cancel()
+        let request = makeRequest(origin: userLocation.coordinate, destination: dest.coordinate, mode: transportMode, alternates: false)
         rerouteTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let routes = try await activeProvider.calculateRoutes(
-                    from: userLocation.coordinate,
-                    to: dest.coordinate,
-                    mode: routeMode,
-                    avoidTolls: self.avoidTolls,
-                    avoidHighways: self.avoidHighways,
-                    alternates: false
-                )
+                let response = try await MKDirections(request: request).calculate()
                 guard !Task.isCancelled else { return }
                 self.isRerouting = false
-                if let newRoute = routes.first {
+                if let newRoute = response.routes.first {
                     self.activeRoute = newRoute
                     self.currentStepIndex = 0
-                    self.remainingDistance = newRoute.distanceMeters
+                    self.remainingDistance = newRoute.distance
                     self.remainingTime = newRoute.expectedTravelTime
                     self.offRouteCount = 0
                     self.alertEngine.reset()
@@ -506,16 +511,33 @@ final class NavigationCoordinator: ObservableObject {
                         key: "rerouted-\(Int(Date().timeIntervalSince1970 / 20))",
                         line1: Self.formatDuration(newRoute.expectedTravelTime),
                         line2: "Lộ trình mới",
-                        line3: Self.formatDistance(newRoute.distanceMeters)
+                        line3: Self.formatDistance(newRoute.distance)
                     )
                     self.sendWatchAlert(key: rerouteMsg.key, title: rerouteMsg.title, body: rerouteMsg.body, band: band, model: model)
                 }
             } catch {
                 guard !Task.isCancelled else { return }
                 self.isRerouting = false
-                self.routeError = "Không thể tính lại lộ trình (\(error.localizedDescription)). Đang giữ tuyến hiện tại."
             }
         }
+    }
+
+    private func makeRequest(
+        origin: CLLocationCoordinate2D,
+        destination: CLLocationCoordinate2D,
+        mode: PlaceTransportMode,
+        alternates: Bool
+    ) -> MKDirections.Request {
+        let request = MKDirections.Request()
+        request.source = MKMapItem(placemark: MKPlacemark(coordinate: origin))
+        request.destination = MKMapItem(placemark: MKPlacemark(coordinate: destination))
+        request.transportType = mode.mkType
+        request.requestsAlternateRoutes = alternates
+        if mode == .automobile {
+            request.tollPreference = avoidTolls ? .avoid : .any
+            request.highwayPreference = avoidHighways ? .avoid : .any
+        }
+        return request
     }
 
     private func sendWatchAlert(key: String, title: String, body: String, band: Band?, model: AppModel) {
@@ -582,24 +604,28 @@ final class NavigationCoordinator: ObservableObject {
         return polyline.points()[idx].coordinate
     }
 
-    private static func deduplicateRoutes(_ options: [NormalizedRoute]) -> [NormalizedRoute] {
-        var kept: [NormalizedRoute] = []
+    /// Geometry-based route deduplication: never deduplicates by ETA alone.
+    /// Two routes are treated as duplicates only when their total distance AND sampled polyline
+    /// geometry are nearly identical (average separation < 60 m and distance delta < 5%).
+    private static func deduplicateRoutes(_ options: [RouteOption]) -> [RouteOption] {
+        var kept: [RouteOption] = []
         for candidate in options {
             let isDuplicate = kept.contains { existing in
-                let maxDist = max(existing.distanceMeters, candidate.distanceMeters)
+                let maxDist = max(existing.route.distance, candidate.route.distance)
                 guard maxDist > 0 else { return true }
-                let distRatio = abs(existing.distanceMeters - candidate.distanceMeters) / maxDist
+                let distRatio = abs(existing.route.distance - candidate.route.distance) / maxDist
                 guard distRatio < 0.05 else { return false }
 
-                let pairs = min(existing.sampledPoints.count, candidate.sampledPoints.count)
+                let pairs = min(existing.polylinePoints.count, candidate.polylinePoints.count)
                 guard pairs > 0 else { return false }
                 var totalSep: CLLocationDistance = 0
                 for i in 0..<pairs {
-                    let a = MKMapPoint(existing.sampledPoints[i])
-                    let b = MKMapPoint(candidate.sampledPoints[i])
+                    let a = MKMapPoint(existing.polylinePoints[i])
+                    let b = MKMapPoint(candidate.polylinePoints[i])
                     totalSep += a.distance(to: b)
                 }
-                return (totalSep / Double(pairs)) < 60
+                let avgSep = totalSep / Double(pairs)
+                return avgSep < 60
             }
             if !isDuplicate {
                 kept.append(candidate)
@@ -608,19 +634,23 @@ final class NavigationCoordinator: ObservableObject {
         return kept
     }
 
+    /// Picks non-overlapping ETA label coordinates across routes for the current visible map span.
+    /// The selected route always gets priority; an alternate route tries multiple anchor points
+    /// and hides ONLY its label (never the polyline) if all candidates collide.
     func computeETALabelPlacements(visibleSpan: MKCoordinateSpan?) -> [ETALabelPlacement] {
-        guard let selected = selectedRoute else { return [] }
+        guard let selected = selectedRouteOption else { return [] }
         let latThreshold = max((visibleSpan?.latitudeDelta ?? 0.03) * 0.085, 0.0008)
         let lonThreshold = max((visibleSpan?.longitudeDelta ?? 0.03) * 0.19, 0.0014)
 
         var placed: [ETALabelPlacement] = []
-        placed.append(ETALabelPlacement(route: selected, coordinate: Self.midpoint(of: selected.polyline), isSelected: true))
+        let selectedCoord = Self.midpoint(of: selected.route.polyline)
+        placed.append(ETALabelPlacement(option: selected, coordinate: selectedCoord, isSelected: true))
 
         let candidateFractions: [Double] = [0.5, 0.35, 0.65, 0.25, 0.75]
-        for alt in alternativeRoutes {
+        for alt in alternativeRouteOptions {
             var chosen: CLLocationCoordinate2D?
             for frac in candidateFractions {
-                let candidate = Self.coordinate(on: alt.polyline, atFraction: frac)
+                let candidate = Self.coordinate(on: alt.route.polyline, atFraction: frac)
                 let collides = placed.contains { existing in
                     abs(existing.coordinate.latitude - candidate.latitude) < latThreshold &&
                     abs(existing.coordinate.longitude - candidate.longitude) < lonThreshold
@@ -631,10 +661,16 @@ final class NavigationCoordinator: ObservableObject {
                 }
             }
             if let chosen {
-                placed.append(ETALabelPlacement(route: alt, coordinate: chosen, isSelected: false))
+                placed.append(ETALabelPlacement(option: alt, coordinate: chosen, isSelected: false))
             }
         }
         return placed
+    }
+
+    private static func coordinate(atEndOf polyline: MKPolyline) -> CLLocationCoordinate2D {
+        let count = polyline.pointCount
+        guard count > 0 else { return CLLocationCoordinate2D() }
+        return polyline.points()[count - 1].coordinate
     }
 
     private static func minimumDistance(from coord: CLLocationCoordinate2D, to polyline: MKPolyline) -> CLLocationDistance {
@@ -643,6 +679,7 @@ final class NavigationCoordinator: ObservableObject {
         let userPoint = MKMapPoint(coord)
         let points = polyline.points()
         var best = CLLocationDistance.greatestFiniteMagnitude
+        // Stride sampling keeps this fast even on long routes
         let step = max(1, count / 120)
         var i = 0
         while i < count {

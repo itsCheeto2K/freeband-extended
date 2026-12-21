@@ -48,11 +48,10 @@ final class PlaceDetailService {
         to destination: CLLocationCoordinate2D,
         mode: PlaceTransportMode
     ) async throws -> PlaceRoutePreview? {
-        guard let mkType = mode.mkType else { return nil }
         let request = MKDirections.Request()
         request.source = MKMapItem(placemark: MKPlacemark(coordinate: origin))
         request.destination = MKMapItem(placemark: MKPlacemark(coordinate: destination))
-        request.transportType = mkType
+        request.transportType = mode.mkType
         request.requestsAlternateRoutes = false
 
         let response = try await MKDirections(request: request).calculate()

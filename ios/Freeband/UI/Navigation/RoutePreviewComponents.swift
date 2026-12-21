@@ -166,7 +166,7 @@ struct RoutePreferencesView: View {
 
 /// Prominent ETA summary block for the currently selected route.
 struct RouteSummaryView: View {
-    let route: NormalizedRoute
+    let route: MKRoute
     let isRecommended: Bool
 
     var body: some View {
@@ -176,7 +176,7 @@ struct RouteSummaryView: View {
                     .font(.system(size: 30, weight: .bold))
                     .foregroundStyle(PlaceDetailTheme.brightTeal)
 
-                Text("(\(NavigationCoordinator.formatDistance(route.distanceMeters)))")
+                Text("(\(NavigationCoordinator.formatDistance(route.distance)))")
                     .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(MapSearchTheme.secondaryText)
 
@@ -188,25 +188,20 @@ struct RouteSummaryView: View {
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(MapSearchTheme.chipText)
 
-                if !route.summaryName.isEmpty {
-                    Text("· qua \(route.summaryName)")
+                if !route.name.isEmpty {
+                    Text("· qua \(route.name)")
                         .font(.system(size: 13.5))
                         .foregroundStyle(MapSearchTheme.secondaryText)
                         .lineLimit(1)
                 }
             }
 
-            HStack(spacing: 8) {
-                if isRecommended {
-                    Text("Tuyến đường đề xuất")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(PlaceDetailTheme.brightTeal)
-                }
-                Text(route.dataProvenance)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(MapSearchTheme.secondaryText)
+            if isRecommended {
+                Text("Tuyến đường đề xuất")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(PlaceDetailTheme.brightTeal)
+                    .padding(.top, 2)
             }
-            .padding(.top, 2)
         }
     }
 }

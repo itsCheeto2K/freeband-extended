@@ -167,9 +167,9 @@ struct ActiveNavigationView: View {
                 .padding(.top, 8)
             } else {
                 ManeuverPanel(
-                    instruction: coordinator.currentManeuver?.instruction ?? "",
+                    instruction: coordinator.currentStep?.instructions ?? "",
                     distanceText: NavigationCoordinator.formatDistance(coordinator.distanceToNextTurn),
-                    nextInstruction: coordinator.nextManeuver?.instruction,
+                    nextInstruction: coordinator.nextStep?.instructions,
                     isRerouting: coordinator.isRerouting
                 )
                 .padding(.top, 8)
