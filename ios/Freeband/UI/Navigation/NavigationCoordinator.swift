@@ -666,14 +666,14 @@ final class NavigationCoordinator: ObservableObject {
 
     // MARK: - Formatting & Geometry
 
-    static func formatDistance(_ meters: CLLocationDistance) -> String {
+    nonisolated static func formatDistance(_ meters: CLLocationDistance) -> String {
         if meters < 1000 {
             return String(format: "%.0f m", max(meters, 0))
         }
         return String(format: "%.1f km", meters / 1000)
     }
 
-    static func formatDuration(_ seconds: TimeInterval) -> String {
+    nonisolated static func formatDuration(_ seconds: TimeInterval) -> String {
         let minutes = max(1, Int((seconds / 60).rounded()))
         if minutes < 60 { return "\(minutes) phút" }
         let hours = minutes / 60
