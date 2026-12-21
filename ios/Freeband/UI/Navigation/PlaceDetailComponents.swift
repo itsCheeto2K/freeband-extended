@@ -55,6 +55,16 @@ struct PlaceHeaderView: View {
                     .lineLimit(2)
             }
 
+            if let source = details.sourceLabel, !source.isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: "link")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("Từ \(source)")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundStyle(PlaceDetailTheme.brightTeal)
+            }
+
             if !details.address.isEmpty {
                 Text(details.address)
                     .font(.system(size: 13))

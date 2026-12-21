@@ -1,15 +1,22 @@
 import MapKit
 import SwiftUI
+import UIKit
 
-/// Full-screen search overlay with auto-focused TextField, saved places, history, and MapKit autocomplete.
+/// Full-screen search overlay with auto-focused TextField, manual Google Maps link import,
+/// saved places, history, and MapKit autocomplete.
 struct SearchOverlay: View {
     @ObservedObject var searchModel: MapSearchModel
     var focusOnVoice: Bool = false
     var onClose: () -> Void
     var onSelectResult: (MapPlaceResult?) -> Void
+    var onImportGoogleMaps: ((ExternalLocationImport) -> Void)? = nil
 
     @FocusState private var isFocused: Bool
     @State private var showVoiceNote = false
+    @State private var isResolvingLink = false
+    @State private var linkImportError: String?
+
+    private let urlResolver = GoogleMapsURLResolver()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -34,6 +41,30 @@ struct SearchOverlay: View {
 
             Divider()
                 .overlay(MapSearchTheme.divider)
+
+            // Manual Google Maps link paste button (never reads clipboard in background)
+            if onImportGoogleMaps != nil && searchModel.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                pasteLinkRow
+                Divider()
+                    .overlay(MapSearchTheme.divider)
+            }
+
+            if let linkImportError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.low)
+                    Text(linkImportError)
+                        .font(.system(size: 13))
+                        .foregroundStyle(MapSearchTheme.chipText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                Divider()
+                    .overlay(MapSearchTheme.divider)
+            }
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -298,6 +329,68 @@ struct SearchOverlay: View {
             .fill(MapSearchTheme.divider)
             .frame(height: 0.5)
             .padding(.leading, 60)
+    }
+
+    private var pasteLinkRow: some View {
+        Button {
+            pasteAndImportGoogleMapsLink()
+        } label: {
+            HStack(spacing: 14) {
+                Group {
+                    if isResolvingLink {
+                        ProgressView()
+                            .scaleEffect(0.85)
+                            .tint(PlaceDetailTheme.brightTeal)
+                    } else {
+                        Image(systemName: "link.badge.plus")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(PlaceDetailTheme.brightTeal)
+                    }
+                }
+                .frame(width: 30, height: 30)
+                .background(Circle().fill(MapSearchTheme.surface))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isResolvingLink ? "Đang phân tích liên kết..." : "Dán liên kết Google Maps")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(MapSearchTheme.chipText)
+                    Text("Nhập địa điểm hoặc tuyến đường từ clipboard")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(MapSearchTheme.secondaryText)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isResolvingLink)
+    }
+
+    private func pasteAndImportGoogleMapsLink() {
+        guard !isResolvingLink else { return }
+        linkImportError = nil
+        guard let raw = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            linkImportError = "Clipboard đang trống. Hãy sao chép liên kết từ Google Maps trước."
+            return
+        }
+        isFocused = false
+        isResolvingLink = true
+        let region = searchModel.currentRegion
+        Task {
+            let result = await urlResolver.resolve(input: raw, near: region)
+            await MainActor.run {
+                isResolvingLink = false
+                if result.status == .resolved {
+                    ExternalImportQueue.shared.enqueue(result)
+                    _ = ExternalImportQueue.shared.dequeueAll()
+                    onImportGoogleMaps?(result)
+                } else {
+                    linkImportError = result.errorMessage ?? "Không thể nhận diện liên kết Google Maps này."
+                }
+            }
+        }
     }
 
     private func submitQuery() {

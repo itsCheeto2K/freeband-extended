@@ -128,7 +128,32 @@ struct PlaceDetails: Equatable {
     let phoneNumber: String?
     let websiteURL: URL?
     let timeZoneIdentifier: String?
+    let sourceLabel: String?
     let mapItem: MKMapItem?
+
+    init(
+        id: String,
+        name: String,
+        address: String,
+        categoryTitle: String?,
+        coordinate: CLLocationCoordinate2D,
+        phoneNumber: String?,
+        websiteURL: URL?,
+        timeZoneIdentifier: String?,
+        sourceLabel: String? = nil,
+        mapItem: MKMapItem?
+    ) {
+        self.id = id
+        self.name = name
+        self.address = address
+        self.categoryTitle = categoryTitle
+        self.coordinate = coordinate
+        self.phoneNumber = phoneNumber
+        self.websiteURL = websiteURL
+        self.timeZoneIdentifier = timeZoneIdentifier
+        self.sourceLabel = sourceLabel
+        self.mapItem = mapItem
+    }
 
     static func == (lhs: PlaceDetails, rhs: PlaceDetails) -> Bool {
         lhs.id == rhs.id &&

@@ -97,7 +97,7 @@ final class PlaceDetailViewModel: ObservableObject {
         placeDetailsError = nil
 
         if let mapItem {
-            placeDetails = Self.makeDetails(id: place.id, mapItem: mapItem)
+            placeDetails = Self.makeDetails(id: place.id, mapItem: mapItem, sourceLabel: place.sourceLabel)
             isLoadingPlaceDetails = false
         } else {
             placeDetails = PlaceDetails(
@@ -109,9 +109,11 @@ final class PlaceDetailViewModel: ObservableObject {
                 phoneNumber: nil,
                 websiteURL: nil,
                 timeZoneIdentifier: nil,
+                sourceLabel: place.sourceLabel,
                 mapItem: nil
             )
-            isLoadingPlaceDetails = true
+            // Keep Custom POIs from Google Maps immediately usable even if Apple Maps has no match
+            isLoadingPlaceDetails = (place.sourceLabel == nil)
         }
 
         let targetID = place.id
@@ -127,7 +129,23 @@ final class PlaceDetailViewModel: ObservableObject {
 
             if let resolvedItem {
                 self.selectedMapItem = resolvedItem
-                self.placeDetails = Self.makeDetails(id: targetID, mapItem: resolvedItem)
+                // Preserve imported Google Maps name & sourceLabel on Custom POIs
+                if place.sourceLabel != nil {
+                    self.placeDetails = PlaceDetails(
+                        id: targetID,
+                        name: place.name,
+                        address: resolvedItem.placemark.title ?? place.subtitle,
+                        categoryTitle: resolvedItem.pointOfInterestCategory?.freebandVietnameseName,
+                        coordinate: place.coordinate,
+                        phoneNumber: resolvedItem.phoneNumber?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                        websiteURL: resolvedItem.url,
+                        timeZoneIdentifier: resolvedItem.timeZone?.identifier,
+                        sourceLabel: place.sourceLabel,
+                        mapItem: resolvedItem
+                    )
+                } else {
+                    self.placeDetails = Self.makeDetails(id: targetID, mapItem: resolvedItem)
+                }
             }
             self.isLoadingPlaceDetails = false
 
@@ -204,7 +222,7 @@ final class PlaceDetailViewModel: ObservableObject {
         routeTask = nil
     }
 
-    private static func makeDetails(id: String, mapItem: MKMapItem) -> PlaceDetails {
+    private static func makeDetails(id: String, mapItem: MKMapItem, sourceLabel: String? = nil) -> PlaceDetails {
         PlaceDetails(
             id: id,
             name: mapItem.name ?? mapItem.placemark.title ?? "Địa điểm",
@@ -214,6 +232,7 @@ final class PlaceDetailViewModel: ObservableObject {
             phoneNumber: mapItem.phoneNumber?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
             websiteURL: mapItem.url,
             timeZoneIdentifier: mapItem.timeZone?.identifier,
+            sourceLabel: sourceLabel,
             mapItem: mapItem
         )
     }

@@ -9,6 +9,7 @@ import UIKit
 struct NavigationMapView: View {
     @EnvironmentObject private var router: AppRouter
     @EnvironmentObject private var model: AppModel
+    @Environment(\.scenePhase) private var scenePhase
     @Query(sort: \Band.addedAt) private var bands: [Band]
     @AppStorage("selectedBand") private var selectedBand = ""
 
@@ -37,6 +38,8 @@ struct NavigationMapView: View {
     @State private var isLookAroundPresented = false
     @State private var isLookAroundLoading = false
     @State private var lookAroundMessage: String?
+    @State private var pendingImportConfirmation: ExternalLocationImport?
+    @State private var importNoticeMessage: String?
 
     private let overlayAnimation = Animation.easeInOut(duration: 0.25)
     private static let defaultFollowDistance: CLLocationDistance = 1200
@@ -466,6 +469,12 @@ struct NavigationMapView: View {
                         openPlaceDetail(place)
                     }
                     isSearchCoverPresented = false
+                },
+                onImportGoogleMaps: { imported in
+                    isSearchCoverPresented = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                        handleExternalImport(imported)
+                    }
                 }
             )
         }
@@ -523,6 +532,45 @@ struct NavigationMapView: View {
             print("[MAP] NavigationMapView.onAppear (single Map instance)")
             #endif
             location.start()
+            consumePendingExternalImports()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                consumePendingExternalImports()
+            }
+        }
+        .alert(
+            "Thay đổi điểm đến?",
+            isPresented: Binding(
+                get: { pendingImportConfirmation != nil },
+                set: { if !$0 { pendingImportConfirmation = nil } }
+            )
+        ) {
+            Button("Hủy", role: .cancel) {
+                pendingImportConfirmation = nil
+            }
+            Button("Chuyển đến") {
+                if let pending = pendingImportConfirmation {
+                    pendingImportConfirmation = nil
+                    nav.stopNavigation()
+                    applyExternalImport(pending)
+                }
+            }
+        } message: {
+            Text("Bạn đang trong phiên điều hướng. Bạn có muốn dừng chuyến hiện tại để mở địa điểm vừa nhập từ Google Maps?")
+        }
+        .alert(
+            "Thông báo nhập liên kết",
+            isPresented: Binding(
+                get: { importNoticeMessage != nil },
+                set: { if !$0 { importNoticeMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                importNoticeMessage = nil
+            }
+        } message: {
+            Text(importNoticeMessage ?? "")
         }
         .onDisappear {
             location.stop()
@@ -747,6 +795,83 @@ struct NavigationMapView: View {
         northUp.heading = 0
         withAnimation(overlayAnimation) {
             position = .camera(northUp)
+        }
+    }
+
+    private func consumePendingExternalImports() {
+        let items = ExternalImportQueue.shared.dequeueAll()
+        if let latest = items.last {
+            handleExternalImport(latest)
+        }
+    }
+
+    private func handleExternalImport(_ imported: ExternalLocationImport) {
+        if nav.mode == .activeNavigation {
+            pendingImportConfirmation = imported
+            return
+        }
+        applyExternalImport(imported)
+    }
+
+    private func applyExternalImport(_ imported: ExternalLocationImport) {
+        guard imported.status == .resolved else {
+            importNoticeMessage = imported.errorMessage ?? "Không thể nhập liên kết Google Maps này."
+            return
+        }
+
+        if imported.importType == .directions {
+            guard let dest = imported.destination, let destCoord = dest.coordinate else {
+                importNoticeMessage = "Liên kết chỉ đường chưa có tọa độ điểm đến rõ ràng."
+                return
+            }
+            let destPlace = MapPlaceResult(
+                id: "gmaps-dir-dest-\(imported.id)",
+                name: dest.name,
+                subtitle: "Từ Google Maps",
+                coordinate: destCoord,
+                sourceLabel: "Google Maps"
+            )
+            let originPlace: MapPlaceResult?
+            if let origin = imported.origin, let originCoord = origin.coordinate {
+                originPlace = MapPlaceResult(
+                    id: "gmaps-dir-orig-\(imported.id)",
+                    name: origin.name,
+                    subtitle: "Từ Google Maps",
+                    coordinate: originCoord,
+                    sourceLabel: "Google Maps"
+                )
+            } else {
+                originPlace = nil
+            }
+
+            var notices: [String] = []
+            if let unsupported = imported.travelMode?.unsupportedNotice {
+                notices.append(unsupported)
+            }
+            if !imported.waypoints.isEmpty {
+                notices.append("MapKit chỉ hỗ trợ tính lộ trình từ điểm xuất phát đến điểm đến chính (đã bỏ qua \(imported.waypoints.count) điểm dừng trung gian).")
+            }
+            if !notices.isEmpty {
+                importNoticeMessage = notices.joined(separator: "\n")
+            }
+
+            isFollowingUser = false
+            selectedMapFeature = nil
+            searchModel.selectedPlace = destPlace
+            placeVM.select(place: destPlace)
+            nav.enterRoutePreview(
+                origin: originPlace,
+                destination: destPlace,
+                preferredMode: imported.travelMode?.supportedMapKitMode,
+                userLocation: location.lastLocation
+            )
+            return
+        }
+
+        if let customPlace = imported.asCustomMapPlace {
+            openPlaceDetail(customPlace)
+        } else {
+            importNoticeMessage = imported.errorMessage ?? "Không tìm thấy tọa độ ghim chính xác từ liên kết."
         }
     }
 

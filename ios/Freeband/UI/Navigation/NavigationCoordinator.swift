@@ -176,6 +176,22 @@ final class NavigationCoordinator: ObservableObject {
         calculateRoutes(userLocation: userLocation)
     }
 
+    func enterRoutePreview(
+        origin: MapPlaceResult?,
+        destination: MapPlaceResult,
+        preferredMode: PlaceTransportMode?,
+        userLocation: CLLocation?
+    ) {
+        self.destination = destination
+        self.customOrigin = origin
+        if let preferredMode {
+            self.transportMode = preferredMode
+        }
+        self.mode = .routePreview
+        self.modeETAs = [:]
+        calculateRoutes(userLocation: userLocation)
+    }
+
     func swapEndpoints(userLocation: CLLocation?) {
         guard let currentDest = destination else { return }
         if let origin = customOrigin {

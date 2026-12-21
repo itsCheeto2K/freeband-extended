@@ -180,12 +180,29 @@ struct MapPlaceResult: Identifiable, Hashable {
     let subtitle: String
     let coordinate: CLLocationCoordinate2D
     let category: MapQuickCategory?
+    let sourceLabel: String?
 
     var asStoredPlace: StoredPlace {
         StoredPlace(id: id, name: name, subtitle: subtitle, latitude: coordinate.latitude, longitude: coordinate.longitude)
     }
 
-    init(mapItem: MKMapItem, category: MapQuickCategory? = nil) {
+    init(
+        id: String,
+        name: String,
+        subtitle: String,
+        coordinate: CLLocationCoordinate2D,
+        category: MapQuickCategory? = nil,
+        sourceLabel: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.subtitle = subtitle
+        self.coordinate = coordinate
+        self.category = category
+        self.sourceLabel = sourceLabel
+    }
+
+    init(mapItem: MKMapItem, category: MapQuickCategory? = nil, sourceLabel: String? = nil) {
         let coord = mapItem.placemark.coordinate
         let title = mapItem.name ?? mapItem.placemark.title ?? "Địa điểm"
         let detail = mapItem.placemark.title ?? ""
@@ -194,14 +211,16 @@ struct MapPlaceResult: Identifiable, Hashable {
         self.subtitle = detail
         self.coordinate = coord
         self.category = category
+        self.sourceLabel = sourceLabel
     }
 
-    init(stored: StoredPlace) {
+    init(stored: StoredPlace, sourceLabel: String? = nil) {
         self.id = stored.id
         self.name = stored.name
         self.subtitle = stored.subtitle
         self.coordinate = stored.coordinate
         self.category = nil
+        self.sourceLabel = sourceLabel
     }
 
     static func == (lhs: MapPlaceResult, rhs: MapPlaceResult) -> Bool {
