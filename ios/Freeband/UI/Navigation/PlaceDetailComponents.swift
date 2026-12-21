@@ -374,6 +374,20 @@ struct PlaceOverviewView: View {
                 onCopy(details.formattedCoordinates, "Đã sao chép tọa độ")
             }
 
+            let plusCode = OpenLocationCode.encode(
+                latitude: details.coordinate.latitude,
+                longitude: details.coordinate.longitude,
+                codeLength: 11
+            )
+            PlaceInformationRow(
+                systemImage: "plus.app",
+                title: "Plus Code",
+                value: plusCode,
+                trailingIcon: "doc.on.doc"
+            ) {
+                onCopy(plusCode, "Đã sao chép Plus Code")
+            }
+
             if let mapItem = details.mapItem {
                 PlaceInformationRow(
                     systemImage: "map.fill",

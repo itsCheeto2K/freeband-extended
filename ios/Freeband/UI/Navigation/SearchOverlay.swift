@@ -12,7 +12,7 @@ struct SearchOverlay: View {
     var onImportGoogleMaps: ((ExternalLocationImport) -> Void)? = nil
 
     @FocusState private var isFocused: Bool
-    @State private var showVoiceNote = false
+    @StateObject private var voice = VoiceSearchController()
     @State private var isResolvingLink = false
     @State private var linkImportError: String?
 
@@ -25,12 +25,27 @@ struct SearchOverlay: View {
                 .padding(.top, 8)
                 .padding(.bottom, 10)
 
-            if showVoiceNote {
+            if voice.isListening {
                 HStack(spacing: 8) {
-                    Image(systemName: "mic.fill")
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 8, height: 8)
+                    Text("Đang nghe tiếng Việt... nhấn micro để dừng.")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(MapSearchTheme.chipText)
+                    Spacer()
+                    Button("Dừng") { voice.stop() }
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(MapSearchTheme.accent)
-                    Text("Nhấn biểu tượng micro trên bàn phím để đọc địa điểm.")
+                        .foregroundStyle(PlaceDetailTheme.brightTeal)
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 8)
+            } else if let voiceErr = voice.errorMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "mic.slash.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.low)
+                    Text(voiceErr)
                         .font(.system(size: 13))
                         .foregroundStyle(MapSearchTheme.secondaryText)
                     Spacer()
@@ -85,10 +100,18 @@ struct SearchOverlay: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(MapSearchTheme.overlayBackground.ignoresSafeArea())
         .onAppear {
-            showVoiceNote = focusOnVoice
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                isFocused = true
+            if focusOnVoice {
+                voice.start { transcript in
+                    searchModel.query = transcript
+                }
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    isFocused = true
+                }
             }
+        }
+        .onDisappear {
+            voice.stop()
         }
     }
 
@@ -133,12 +156,14 @@ struct SearchOverlay: View {
             }
 
             Button {
-                showVoiceNote = true
-                isFocused = true
+                isFocused = false
+                voice.toggle { transcript in
+                    searchModel.query = transcript
+                }
             } label: {
-                Image(systemName: "mic.fill")
+                Image(systemName: voice.isListening ? "stop.circle.fill" : "mic.fill")
                     .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(showVoiceNote ? MapSearchTheme.accent : MapSearchTheme.chipText)
+                    .foregroundStyle(voice.isListening ? Color.red : MapSearchTheme.chipText)
                     .frame(width: 30, height: 30)
             }
             .buttonStyle(.plain)
@@ -396,10 +421,28 @@ struct SearchOverlay: View {
     private func submitQuery() {
         let trimmed = searchModel.query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        voice.stop()
         isFocused = false
 
-        // Prioritize official Open Location Code (Plus Code) parsing over normal address search
-        if let plusCodeInput = OpenLocationCode.extractComponents(from: trimmed) {
+        // Unified SearchInputRouter priority: 1. URL -> 2. Plus Code -> 3. Coordinates -> 4. Normal Search
+        switch SearchInputRouter.classify(trimmed) {
+        case .googleMapsURL:
+            isResolvingLink = true
+            linkImportError = nil
+            let region = searchModel.currentRegion
+            Task {
+                let result = await urlResolver.resolve(input: trimmed, near: region)
+                await MainActor.run {
+                    isResolvingLink = false
+                    if result.status == .resolved, let onImportGoogleMaps {
+                        onImportGoogleMaps(result)
+                    } else {
+                        linkImportError = result.errorMessage ?? "Không thể nhập liên kết Google Maps này."
+                    }
+                }
+            }
+
+        case .plusCode(let plusCodeInput):
             isResolvingLink = true
             linkImportError = nil
             let region = searchModel.currentRegion
@@ -422,12 +465,16 @@ struct SearchOverlay: View {
                     }
                 }
             }
-            return
-        }
 
-        searchModel.search(query: trimmed) {
-            onSelectResult(searchModel.selectedPlace)
+        case .coordinates(let coordPlace):
+            onSelectResult(coordPlace)
             onClose()
+
+        case .textQuery(let query):
+            searchModel.search(query: query) {
+                onSelectResult(searchModel.selectedPlace)
+                onClose()
+            }
         }
     }
 }

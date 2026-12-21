@@ -54,7 +54,8 @@ struct NavigationMapView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            // Single persistent Map instance across all navigation modes
+            // Single persistent Map instance across all navigation modes wrapped in MapReader for Long Press Dropped Pin
+            MapReader { proxy in
             Map(position: $position, selection: $selectedMapFeature) {
                 // Real meter-based GPS accuracy circle
                 if let userLoc = location.lastLocation,
@@ -178,7 +179,19 @@ struct NavigationMapView: View {
                         }
                 }
             )
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.55)
+                    .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .local))
+                    .onEnded { value in
+                        guard nav.mode == .exploring || nav.mode == .placeDetail else { return }
+                        if case .second(true, let drag?) = value,
+                           let coordinate = proxy.convert(drag.location, from: .local) {
+                            dropPin(at: coordinate)
+                        }
+                    }
+            )
             .ignoresSafeArea(edges: .top)
+            } // MapReader
 
             // EXPLORING MODE UI
             if nav.mode == .exploring && !isSearchPresented {
@@ -677,6 +690,47 @@ struct NavigationMapView: View {
             nav.mode = .placeDetail
         }
         focusCamera(on: place.coordinate, distance: 1100, detent: .medium)
+    }
+
+    private func dropPin(at coordinate: CLLocationCoordinate2D) {
+        let formatted = String(format: "%.6f, %.6f", coordinate.latitude, coordinate.longitude)
+        let id = "pin-\(formatted)"
+        let initialPlace = MapPlaceResult(
+            id: id,
+            name: "Ghim đã thả",
+            subtitle: formatted,
+            coordinate: coordinate,
+            category: nil,
+            sourceLabel: "Ghim thủ công"
+        )
+        openPlaceDetail(initialPlace)
+
+        // Reverse geocode for display address ONLY — never replaces the user's dropped coordinate
+        let geocoder = CLGeocoder()
+        let loc = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        geocoder.reverseGeocodeLocation(loc) { placemarks, _ in
+            guard let placemark = placemarks?.first else { return }
+            let parts = [placemark.name, placemark.thoroughfare, placemark.subLocality, placemark.locality]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+            var unique: [String] = []
+            for p in parts where !unique.contains(p) { unique.append(p) }
+            let address = unique.joined(separator: ", ")
+            guard !address.isEmpty else { return }
+            Task { @MainActor in
+                guard placeVM.selectedPlace?.id == id else { return }
+                let updated = MapPlaceResult(
+                    id: id,
+                    name: placemark.name ?? "Ghim đã thả",
+                    subtitle: address,
+                    coordinate: coordinate,
+                    category: nil,
+                    sourceLabel: "Ghim thủ công"
+                )
+                searchModel.selectedPlace = updated
+                placeVM.select(place: updated)
+            }
+        }
     }
 
     private func closePlaceDetail() {

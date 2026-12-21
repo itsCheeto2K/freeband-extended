@@ -38,48 +38,64 @@ enum MapSearchTheme {
 
 enum MapQuickCategory: String, CaseIterable, Identifiable {
     case restaurant
-    case shopping
     case cafe
-    case hotel
+    case convenience
+    case supermarket
+    case shopping
     case gasStation
-    case parking
+    case pharmacy
     case hospital
+    case atm
+    case parking
+    case hotel
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .restaurant: return "Nhà hàng"
-        case .shopping: return "Mua sắm"
         case .cafe: return "Quán cà phê"
-        case .hotel: return "Khách sạn"
+        case .convenience: return "Tiện lợi"
+        case .supermarket: return "Siêu thị"
+        case .shopping: return "Mua sắm"
         case .gasStation: return "Trạm xăng"
-        case .parking: return "Bãi đỗ xe"
+        case .pharmacy: return "Nhà thuốc"
         case .hospital: return "Bệnh viện"
+        case .atm: return "ATM"
+        case .parking: return "Bãi đỗ xe"
+        case .hotel: return "Khách sạn"
         }
     }
 
     var systemImage: String {
         switch self {
         case .restaurant: return "fork.knife"
-        case .shopping: return "bag.fill"
         case .cafe: return "cup.and.saucer.fill"
-        case .hotel: return "bed.double.fill"
+        case .convenience: return "storefront.fill"
+        case .supermarket: return "cart.fill"
+        case .shopping: return "bag.fill"
         case .gasStation: return "fuelpump.fill"
-        case .parking: return "parkingsign.circle.fill"
+        case .pharmacy: return "pills.fill"
         case .hospital: return "cross.case.fill"
+        case .atm: return "banknote.fill"
+        case .parking: return "parkingsign.circle.fill"
+        case .hotel: return "bed.double.fill"
         }
     }
 
     var poiCategories: [MKPointOfInterestCategory] {
         switch self {
         case .restaurant: return [.restaurant]
-        case .shopping: return [.store]
         case .cafe: return [.cafe, .bakery]
-        case .hotel: return [.hotel]
+        case .convenience: return [.store]
+        case .supermarket: return [.foodMarket]
+        case .shopping: return [.store]
         case .gasStation: return [.gasStation]
-        case .parking: return [.parking]
+        case .pharmacy: return [.pharmacy]
         case .hospital: return [.hospital]
+        case .atm: return [.atm, .bank]
+        case .parking: return [.parking]
+        case .hotel: return [.hotel]
         }
     }
 }
@@ -165,12 +181,26 @@ struct SearchHistoryEntry: Codable, Identifiable, Equatable {
     var query: String
     var subtitle: String
     var timestamp: Date
+    var latitude: Double?
+    var longitude: Double?
+    var searchType: String?
 
-    init(id: String = UUID().uuidString, query: String, subtitle: String = "", timestamp: Date = Date()) {
+    init(
+        id: String = UUID().uuidString,
+        query: String,
+        subtitle: String = "",
+        timestamp: Date = Date(),
+        latitude: Double? = nil,
+        longitude: Double? = nil,
+        searchType: String? = nil
+    ) {
         self.id = id
         self.query = query
         self.subtitle = subtitle
         self.timestamp = timestamp
+        self.latitude = latitude
+        self.longitude = longitude
+        self.searchType = searchType
     }
 }
 
@@ -249,6 +279,8 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
     @Published var showSearchThisArea = false
 
     private var lastCategorySearchCenter: CLLocationCoordinate2D?
+    private var lastTextSearchQuery: String?
+    private var debounceTask: Task<Void, Never>?
 
     var currentRegion: MKCoordinateRegion? {
         didSet {
@@ -264,7 +296,8 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
 
     private static let historyKey = "freeband.map.searchHistory"
     private static let savedKey = "freeband.map.savedPlaces"
-    private static let maxHistory = 15
+    private static let maxHistory = 50
+    private static let debounceNanoseconds: UInt64 = 280_000_000 // 280 ms
 
     override init() {
         super.init()
@@ -274,13 +307,18 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
     }
 
     func updateCompleter(for text: String) {
+        debounceTask?.cancel()
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         errorMessage = nil
         if trimmed.isEmpty {
             completions = []
             completer.queryFragment = ""
-        } else {
-            completer.queryFragment = trimmed
+            return
+        }
+        debounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.debounceNanoseconds)
+            guard !Task.isCancelled, let self else { return }
+            self.completer.queryFragment = trimmed
         }
     }
 
@@ -288,7 +326,10 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         selectedCategory = nil
-        addHistory(query: trimmed)
+        lastTextSearchQuery = trimmed
+        lastCategorySearchCenter = currentRegion?.center
+        showSearchThisArea = false
+        addHistory(query: trimmed, searchType: "text")
         runLocalSearch(naturalLanguageQuery: trimmed, category: nil, selectFirst: true, completion: completion)
     }
 
@@ -347,18 +388,23 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
     }
 
     func searchCategoryInCurrentArea(userLocation: CLLocation?) {
-        guard let category = selectedCategory, let region = currentRegion else { return }
+        guard let region = currentRegion else { return }
         showSearchThisArea = false
         selectedPlace = nil
-        let radius = Self.radius(for: region, maxRadius: 10000)
-        let centerLoc = CLLocation(latitude: region.center.latitude, longitude: region.center.longitude)
-        runCategorySearch(
-            category: category,
-            center: region.center,
-            initialRadius: radius,
-            maxRadius: radius,
-            sortReference: userLocation ?? centerLoc
-        )
+        if let category = selectedCategory {
+            let radius = Self.radius(for: region, maxRadius: 10000)
+            let centerLoc = CLLocation(latitude: region.center.latitude, longitude: region.center.longitude)
+            runCategorySearch(
+                category: category,
+                center: region.center,
+                initialRadius: radius,
+                maxRadius: radius,
+                sortReference: userLocation ?? centerLoc
+            )
+        } else if let textQuery = lastTextSearchQuery, !textQuery.isEmpty {
+            lastCategorySearchCenter = region.center
+            runLocalSearch(naturalLanguageQuery: textQuery, category: nil, selectFirst: false, completion: nil)
+        }
     }
 
     func selectStoredPlace(_ place: StoredPlace) {
@@ -438,7 +484,16 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
                 self.completions = []
                 return
             }
-            self.completions = items
+            // Deduplicate suggestions by normalized title + subtitle
+            var seen = Set<String>()
+            var unique: [MKLocalSearchCompletion] = []
+            for item in items {
+                let key = "\(item.title.lowercased())|\(item.subtitle.lowercased())"
+                if seen.insert(key).inserted {
+                    unique.append(item)
+                }
+            }
+            self.completions = unique
         }
     }
 
@@ -545,7 +600,8 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
     }
 
     private func updateSearchThisAreaVisibility(for newCenter: CLLocationCoordinate2D) {
-        guard selectedCategory != nil, let lastCenter = lastCategorySearchCenter else {
+        guard (selectedCategory != nil || lastTextSearchQuery != nil),
+              let lastCenter = lastCategorySearchCenter else {
             showSearchThisArea = false
             return
         }
@@ -612,9 +668,24 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
         }
     }
 
-    private func addHistory(query: String, subtitle: String = "") {
+    private func addHistory(
+        query: String,
+        subtitle: String = "",
+        latitude: Double? = nil,
+        longitude: Double? = nil,
+        searchType: String? = nil
+    ) {
         history.removeAll { $0.query.caseInsensitiveCompare(query) == .orderedSame }
-        history.insert(SearchHistoryEntry(query: query, subtitle: subtitle), at: 0)
+        history.insert(
+            SearchHistoryEntry(
+                query: query,
+                subtitle: subtitle,
+                latitude: latitude,
+                longitude: longitude,
+                searchType: searchType
+            ),
+            at: 0
+        )
         if history.count > Self.maxHistory {
             history = Array(history.prefix(Self.maxHistory))
         }

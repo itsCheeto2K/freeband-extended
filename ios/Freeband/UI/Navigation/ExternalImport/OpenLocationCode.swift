@@ -270,7 +270,7 @@ enum OpenLocationCode {
 
     // MARK: - Internal Encoder (used by recoverNearest)
 
-    private static func encode(latitude: Double, longitude: Double, codeLength: Int) -> String {
+    static func encode(latitude: Double, longitude: Double, codeLength: Int = 10) -> String {
         let clampedLength = min(max(codeLength, 2), maxDigitCount)
         var lat = min(max(latitude, -latitudeMax), latitudeMax)
         if lat == latitudeMax {

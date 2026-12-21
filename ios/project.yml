@@ -32,6 +32,8 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSBluetoothAlwaysUsageDescription: Freeband uses Bluetooth to talk directly to the band on your wrist.
         NSLocationWhenInUseUsageDescription: Freeband uses your location to show your position on the map, provide navigation directions, and optionally share it with your band when you turn that on.
+        NSMicrophoneUsageDescription: Freeband uses the microphone for Vietnamese voice search on the map screen.
+        NSSpeechRecognitionUsageDescription: Freeband uses speech recognition to turn your voice into a map search query.
         ITSAppUsesNonExemptEncryption: false
         LSApplicationCategoryType: public.app-category.healthcare-fitness
         UILaunchScreen: {}
