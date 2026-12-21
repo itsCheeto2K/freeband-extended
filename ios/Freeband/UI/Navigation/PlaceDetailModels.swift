@@ -55,9 +55,10 @@ enum PlaceDetailTab: String, Identifiable, Equatable {
     }
 }
 
-/// Supported Apple `MKDirections` transport modes.
+/// Supported transport modes (`automobile`/`walking`/`transit` via Apple MapKit; `motorcycle` via Valhalla).
 enum PlaceTransportMode: String, CaseIterable, Identifiable {
     case automobile
+    case motorcycle
     case walking
     case transit
 
@@ -65,7 +66,8 @@ enum PlaceTransportMode: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .automobile: return "Lái xe"
+        case .automobile: return "Ô tô"
+        case .motorcycle: return "Xe máy"
         case .walking: return "Đi bộ"
         case .transit: return "Công cộng"
         }
@@ -74,14 +76,16 @@ enum PlaceTransportMode: String, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .automobile: return "car.fill"
+        case .motorcycle: return "scooter"
         case .walking: return "figure.walk"
         case .transit: return "tram.fill"
         }
     }
 
-    var mkType: MKDirectionsTransportType {
+    var mkType: MKDirectionsTransportType? {
         switch self {
         case .automobile: return .automobile
+        case .motorcycle: return nil
         case .walking: return .walking
         case .transit: return .transit
         }

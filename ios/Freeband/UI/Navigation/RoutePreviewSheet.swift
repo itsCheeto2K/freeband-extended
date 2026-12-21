@@ -57,14 +57,21 @@ struct RoutePreviewSheet: View {
             }
             .padding(.horizontal, 16)
 
-            // Real route preferences (Automobile only)
-            if coordinator.transportMode == .automobile {
+            // Real route preferences (Automobile & Motorcycle)
+            if coordinator.transportMode == .automobile || coordinator.transportMode == .motorcycle {
                 RoutePreferencesView(
                     avoidTolls: coordinator.avoidTolls,
                     avoidHighways: coordinator.avoidHighways,
                     onToggleTolls: { coordinator.toggleAvoidTolls(userLocation: userLocation) },
                     onToggleHighways: { coordinator.toggleAvoidHighways(userLocation: userLocation) }
                 )
+            }
+
+            if coordinator.transportMode == .motorcycle {
+                ValhallaConfigRow(onApply: {
+                    coordinator.calculateRoutes(userLocation: userLocation)
+                })
+                .padding(.horizontal, 16)
             }
 
             // Summary / loading / error
@@ -164,6 +171,82 @@ private struct WatchAlertSettingsCard: View {
         .padding(12)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(PlaceDetailTheme.cardBackground)
+        )
+    }
+}
+
+/// Compact self-hosted Valhalla endpoint & costing profile configuration for true motorcycle routing.
+private struct ValhallaConfigRow: View {
+    @AppStorage(ValhallaRoutingProvider.serverURLKey) private var serverURL = ""
+    @AppStorage(ValhallaRoutingProvider.profileKey) private var profileRaw = ValhallaCostingProfile.motorcycle.rawValue
+    var onApply: () -> Void
+
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "server.rack")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(PlaceDetailTheme.brightTeal)
+                    Text(serverURL.isEmpty ? "Cấu hình máy chủ Valhalla (Xe máy)" : "Valhalla: \(profileRaw)")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(MapSearchTheme.chipText)
+                        .lineLimit(1)
+                    Spacer()
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(MapSearchTheme.secondaryText)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+                TextField("http://192.168.1.x:8002", text: $serverURL)
+                    .font(.system(size: 13))
+                    .foregroundStyle(MapSearchTheme.chipText)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .padding(.horizontal, 10)
+                    .frame(height: 34)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(MapSearchTheme.surface))
+
+                HStack(spacing: 8) {
+                    ForEach(ValhallaCostingProfile.allCases) { p in
+                        let active = profileRaw == p.rawValue
+                        Button {
+                            profileRaw = p.rawValue
+                            onApply()
+                        } label: {
+                            Text(p.shortTitle)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(active ? PlaceDetailTheme.brightTealText : MapSearchTheme.chipText)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 28)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(active ? PlaceDetailTheme.brightTeal : PlaceDetailTheme.iconButtonBackground)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button("Áp dụng", action: onApply)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(PlaceDetailTheme.brightTeal)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(PlaceDetailTheme.cardBackground)
         )
     }
