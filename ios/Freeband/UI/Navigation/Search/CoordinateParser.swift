@@ -1,17 +1,49 @@
 import CoreLocation
 import Foundation
 
+/// Three-state coordinate parse result preventing invalid coordinates from ever falling back
+/// to normal address search (BUG-022).
+enum CoordinateParseResult: Equatable {
+    case notCoordinate
+    case valid(CLLocationCoordinate2D)
+    case invalid(String)
+
+    static func == (lhs: CoordinateParseResult, rhs: CoordinateParseResult) -> Bool {
+        switch (lhs, rhs) {
+        case (.notCoordinate, .notCoordinate):
+            return true
+        case (.valid(let a), .valid(let b)):
+            return a.latitude == b.latitude && a.longitude == b.longitude
+        case (.invalid(let a), .invalid(let b)):
+            return a == b
+        default:
+            return false
+        }
+    }
+}
+
 /// Parses direct GPS coordinate queries in decimal degrees:
 /// - `10.7769, 106.7009`
 /// - `10.7769 106.7009`
 /// - `10.7769° N, 106.7009° E`
 /// Never silently swaps latitude and longitude; rejects NaN, Infinity, and out-of-range values.
 enum CoordinateParser {
-    static func parse(_ raw: String) -> CLLocationCoordinate2D? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+    static let invalidRangeMessage = "Tọa độ không hợp lệ. Vĩ độ phải từ -90 đến 90. Kinh độ phải từ -180 đến 180."
 
-        // Match optional sign, decimal number, optional degree symbol & cardinal direction (N/S then E/W)
+    static func parseResult(_ raw: String) -> CoordinateParseResult {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .notCoordinate }
+
+        // Detect NaN / Infinity coordinate-shaped inputs explicitly
+        let lower = trimmed.lowercased()
+        let nanInfPattern = #"^\s*(?:nan|[+-]?inf(?:inity)?|[+-]?\d+(?:\.\d+)?)\s*°?\s*[ns]?\s*[,\s]\s*(?:nan|[+-]?inf(?:inity)?|[+-]?\d+(?:\.\d+)?)\s*°?\s*[ew]?\s*$"#
+        if let nanRegex = try? NSRegularExpression(pattern: nanInfPattern),
+           nanRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)) != nil {
+            if lower.contains("nan") || lower.contains("inf") {
+                return .invalid(invalidRangeMessage)
+            }
+        }
+
         let pattern = #"^\s*([+-]?\d+(?:\.\d+)?)\s*°?\s*([NnSs])?\s*[,\s]\s*([+-]?\d+(?:\.\d+)?)\s*°?\s*([EeWw])?\s*$"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
@@ -19,7 +51,7 @@ enum CoordinateParser {
               let lonRange = Range(match.range(at: 3), in: trimmed),
               var lat = Double(trimmed[latRange]),
               var lon = Double(trimmed[lonRange]) else {
-            return nil
+            return .notCoordinate
         }
 
         if let nsRange = Range(match.range(at: 2), in: trimmed) {
@@ -36,13 +68,24 @@ enum CoordinateParser {
         guard lat.isFinite, lon.isFinite,
               (-90.0...90.0).contains(lat),
               (-180.0...180.0).contains(lon) else {
-            return nil
+            return .invalid(invalidRangeMessage)
         }
-        return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+        return .valid(CLLocationCoordinate2D(latitude: lat, longitude: lon))
+    }
+
+    static func parse(_ raw: String) -> CLLocationCoordinate2D? {
+        if case .valid(let coord) = parseResult(raw) {
+            return coord
+        }
+        return nil
     }
 
     static func asCustomPlace(from raw: String) -> MapPlaceResult? {
-        guard let coord = parse(raw) else { return nil }
+        guard case .valid(let coord) = parseResult(raw) else { return nil }
+        return makePlace(coordinate: coord)
+    }
+
+    static func makePlace(coordinate coord: CLLocationCoordinate2D) -> MapPlaceResult {
         let formatted = String(format: "%.6f, %.6f", coord.latitude, coord.longitude)
         let id = ExternalLocationImport.makeStableID(
             resolvedURL: "coord:\(formatted)",

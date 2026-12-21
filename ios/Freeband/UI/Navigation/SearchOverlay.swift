@@ -9,6 +9,7 @@ struct SearchOverlay: View {
     var focusOnVoice: Bool = false
     var onClose: () -> Void
     var onSelectResult: (MapPlaceResult?) -> Void
+    var onSelectCategory: ((MapQuickCategory) -> Void)? = nil
     var onImportGoogleMaps: ((ExternalLocationImport) -> Void)? = nil
 
     @FocusState private var isFocused: Bool
@@ -467,10 +468,27 @@ struct SearchOverlay: View {
             }
 
         case .coordinates(let coordPlace):
+            linkImportError = nil
             onSelectResult(coordPlace)
             onClose()
 
+        case .invalidCoordinate(let message):
+            // Cancel any pending search and clear stale results — never fall back to normal search (BUG-022)
+            searchModel.clearSearch()
+            linkImportError = message
+
+        case .category(let category):
+            linkImportError = nil
+            if let onSelectCategory {
+                onSelectCategory(category)
+                onClose()
+            } else {
+                searchModel.toggleCategory(category, userLocation: nil, isFollowingUser: false)
+                onClose()
+            }
+
         case .textQuery(let query):
+            linkImportError = nil
             searchModel.search(query: query) {
                 onSelectResult(searchModel.selectedPlace)
                 onClose()

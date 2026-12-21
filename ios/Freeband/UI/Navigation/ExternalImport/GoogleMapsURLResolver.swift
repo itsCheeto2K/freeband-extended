@@ -116,6 +116,46 @@ final class GoogleMapsURLResolver {
 
         var parsed = Self.parseGoogleMapsURL(original: initialURL, resolved: resolvedURL)
 
+        // Resolve missing directions endpoint coordinates via Plus Code priority or MKLocalSearch
+        if parsed.importType == .directions {
+            var resolvedOrigin = parsed.origin
+            var resolvedDest = parsed.destination
+
+            if let orig = resolvedOrigin, !orig.hasTrustedCoordinate {
+                resolvedOrigin = await resolveEndpoint(orig, near: region)
+            }
+            if let dest = resolvedDest, !dest.hasTrustedCoordinate {
+                resolvedDest = await resolveEndpoint(dest, near: region)
+            }
+
+            parsed = ExternalLocationImport(
+                id: ExternalLocationImport.makeStableID(
+                    resolvedURL: resolvedURL.absoluteString,
+                    lat: resolvedDest?.latitude,
+                    lon: resolvedDest?.longitude,
+                    name: resolvedDest?.name
+                ),
+                sourceProvider: "Google Maps",
+                originalURL: initialURL.absoluteString,
+                resolvedURL: resolvedURL.absoluteString,
+                importType: .directions,
+                placeName: resolvedDest?.name,
+                formattedAddress: nil,
+                latitude: resolvedDest?.latitude,
+                longitude: resolvedDest?.longitude,
+                origin: resolvedOrigin,
+                destination: resolvedDest,
+                waypoints: parsed.waypoints,
+                travelMode: parsed.travelMode,
+                coordinateProvenance: resolvedDest?.provenance ?? .none,
+                status: (resolvedDest?.hasTrustedCoordinate == true) ? .resolved : .failed,
+                errorMessage: (resolvedDest?.hasTrustedCoordinate == true)
+                    ? nil
+                    : "Liên kết chỉ đường chưa có tọa độ điểm đến rõ ràng.",
+                importedAt: Date()
+            )
+        }
+
         // Priority 2: Plus Code embedded inside Google Maps URL query or place name
         if parsed.importType != .directions && !parsed.hasTrustedCoordinate {
             let candidateText = parsed.placeName ?? parsed.formattedAddress
@@ -364,7 +404,51 @@ final class GoogleMapsURLResolver {
             }
         }
 
+        // Extract exact endpoint coordinates from Google Maps data= section (!1d<lon>!2d<lat>)
+        let dataCoords = extractDataWaypointCoordinates(from: resolved.absoluteString)
+        if dataCoords.count >= 2 {
+            let originName = originEndpoint?.name ?? String(format: "%.5f, %.5f", dataCoords[0].latitude, dataCoords[0].longitude)
+            let destName = destEndpoint?.name ?? String(format: "%.5f, %.5f", dataCoords[dataCoords.count - 1].latitude, dataCoords[dataCoords.count - 1].longitude)
+            if originEndpoint?.hasTrustedCoordinate != true {
+                originEndpoint = ExternalEndpoint(
+                    name: originName,
+                    latitude: dataCoords[0].latitude,
+                    longitude: dataCoords[0].longitude,
+                    provenance: .origin
+                )
+            }
+            if destEndpoint?.hasTrustedCoordinate != true {
+                let last = dataCoords[dataCoords.count - 1]
+                destEndpoint = ExternalEndpoint(
+                    name: destName,
+                    latitude: last.latitude,
+                    longitude: last.longitude,
+                    provenance: .destination
+                )
+            }
+            if dataCoords.count > 2 && waypoints.isEmpty {
+                waypoints = dataCoords[1..<(dataCoords.count - 1)].map {
+                    ExternalEndpoint(
+                        name: String(format: "%.5f, %.5f", $0.latitude, $0.longitude),
+                        latitude: $0.latitude,
+                        longitude: $0.longitude,
+                        provenance: .explicitCoordinate
+                    )
+                }
+            }
+        } else if dataCoords.count == 1, destEndpoint?.hasTrustedCoordinate != true {
+            let d = dataCoords[0]
+            let destName = destEndpoint?.name ?? String(format: "%.5f, %.5f", d.latitude, d.longitude)
+            destEndpoint = ExternalEndpoint(
+                name: destName,
+                latitude: d.latitude,
+                longitude: d.longitude,
+                provenance: .destination
+            )
+        }
+
         let travelMode = parseTravelMode(param("travelmode") ?? param("dirflg"))
+            ?? extractDataTravelMode(from: resolved.absoluteString)
         let id = ExternalLocationImport.makeStableID(
             resolvedURL: resolved.absoluteString,
             lat: destEndpoint?.latitude,
@@ -426,6 +510,56 @@ final class GoogleMapsURLResolver {
             .replacingOccurrences(of: "+", with: " ")
             .removingPercentEncoding ?? segment
         return decoded.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    }
+
+    /// Extracts endpoint coordinates from Google Maps `data=` section (`!1d<longitude>!2d<latitude>`).
+    /// Note: longitude comes FIRST (`!1d`), latitude comes SECOND (`!2d`).
+    private static func extractDataWaypointCoordinates(from urlString: String) -> [CLLocationCoordinate2D] {
+        let pattern = #"!1d(-?\d+(?:\.\d+)?)!2d(-?\d+(?:\.\d+)?)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let matches = regex.matches(in: urlString, range: NSRange(urlString.startIndex..., in: urlString))
+        return matches.compactMap { match in
+            guard let lonRange = Range(match.range(at: 1), in: urlString),
+                  let latRange = Range(match.range(at: 2), in: urlString),
+                  let lon = Double(urlString[lonRange]),
+                  let lat = Double(urlString[latRange]),
+                  isValidCoordinate(lat: lat, lon: lon) else {
+                return nil
+            }
+            return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+        }
+    }
+
+    private static func extractDataTravelMode(from urlString: String) -> ExternalTravelMode? {
+        let pattern = #"!3e(\d)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: urlString, range: NSRange(urlString.startIndex..., in: urlString)),
+              let range = Range(match.range(at: 1), in: urlString) else {
+            return nil
+        }
+        switch urlString[range] {
+        case "0": return .driving
+        case "1": return .bicycling
+        case "2": return .walking
+        case "3": return .transit
+        default: return nil
+        }
+    }
+
+    private func resolveEndpoint(_ endpoint: ExternalEndpoint, near region: MKCoordinateRegion?) async -> ExternalEndpoint {
+        // Priority 1: Plus Code inside endpoint text
+        if let plusCode = OpenLocationCode.extractComponents(from: endpoint.name) {
+            let resolved = await resolvePlusCode(plusCode, original: endpoint.name, resolvedURL: nil, near: region)
+            if let lat = resolved.latitude, let lon = resolved.longitude, resolved.status == .resolved {
+                return ExternalEndpoint(name: endpoint.name, latitude: lat, longitude: lon, provenance: .explicitCoordinate)
+            }
+        }
+        // Priority 2: MKLocalSearch fallback for Vietnamese address/name
+        if let item = await geocodeBestMatch(query: endpoint.name, near: region) {
+            let c = item.placemark.coordinate
+            return ExternalEndpoint(name: endpoint.name, latitude: c.latitude, longitude: c.longitude, provenance: .geocoded)
+        }
+        return endpoint
     }
 
     /// Extracts true place pin coordinates from `!3d<lat>!4d<lng>`.

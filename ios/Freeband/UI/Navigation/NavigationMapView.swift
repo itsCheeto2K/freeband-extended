@@ -483,6 +483,15 @@ struct NavigationMapView: View {
                     }
                     isSearchCoverPresented = false
                 },
+                onSelectCategory: { category in
+                    // Never auto-select first POI or teleport camera (BUG-021)
+                    isSearchCoverPresented = false
+                    searchModel.toggleCategory(
+                        category,
+                        userLocation: location.lastLocation,
+                        isFollowingUser: isFollowingUser
+                    )
+                },
                 onImportGoogleMaps: { imported in
                     isSearchCoverPresented = false
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {

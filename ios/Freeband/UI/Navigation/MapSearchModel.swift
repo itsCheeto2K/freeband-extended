@@ -293,6 +293,7 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
 
     private let completer = MKLocalSearchCompleter()
     private var activeSearch: MKLocalSearch?
+    private var searchGeneration: UInt64 = 0
 
     private static let historyKey = "freeband.map.searchHistory"
     private static let savedKey = "freeband.map.savedPlaces"
@@ -417,6 +418,7 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
     }
 
     func clearSearch() {
+        searchGeneration &+= 1
         activeSearch?.cancel()
         activeSearch = nil
         selectedCategory = nil
@@ -512,6 +514,8 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
         maxRadius: CLLocationDistance,
         sortReference: CLLocation
     ) {
+        searchGeneration &+= 1
+        let generation = searchGeneration
         activeSearch?.cancel()
         isSearching = true
         errorMessage = nil
@@ -533,7 +537,7 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
 
         search.start { [weak self] response, error in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.searchGeneration == generation else { return }
                 if let error {
                     #if DEBUG
                     print("[POI SEARCH] error=\(error.localizedDescription)")
@@ -639,6 +643,8 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
         selectFirst: Bool,
         onDone: (() -> Void)?
     ) {
+        searchGeneration &+= 1
+        let generation = searchGeneration
         activeSearch?.cancel()
         isSearching = true
         errorMessage = nil
@@ -647,7 +653,7 @@ final class MapSearchModel: NSObject, ObservableObject, MKLocalSearchCompleterDe
         activeSearch = search
         search.start { [weak self] response, error in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.searchGeneration == generation else { return }
                 self.isSearching = false
                 if let error {
                     self.errorMessage = error.localizedDescription
