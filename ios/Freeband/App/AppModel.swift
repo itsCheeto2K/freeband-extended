@@ -241,8 +241,7 @@ final class AppModel: ObservableObject {
     /// don't run in a suspended app. Once it is open, Bluetooth events wake the app
     /// (docs/STAY-CONNECTED.md section 3).
     func enterBackground() {
-        scheduleBackgroundRefresh()
-        // A sync, a check or a command finishes in the background; only Live is cut short.
+        // Any active command finishes in the background; only Live is cut short.
         if link.phase.isBusy, link.phase != .live {
             Task { await self.finishInBackground() }
         } else {
@@ -312,24 +311,6 @@ final class AppModel: ObservableObject {
         ringer.stop()
         findPhoneAlert?.clear()
         if tellBand { link.stopFindPhone() }
-    }
-
-    /// Plan section 4 ("daily open"): when the app comes to the front, sync if the last sync is
-    /// more than 15 minutes old, Bluetooth is on, no session is running and onboarding is done.
-    func autoSyncIfNeeded(_ band: Band?, onboarded: Bool, now: Date = Date()) {
-        guard onboarded, let band, link.bluetooth == .poweredOn, !link.phase.isBusy else { return }
-        if let last = band.lastSyncAt, now.timeIntervalSince(last) < Self.autoSyncAfter { return }
-        start(band, .sync)
-    }
-
-    static let autoSyncAfter: TimeInterval = 15 * 60
-
-    /// For pull to refresh: starts a sync and returns when the session has ended.
-    func syncAndWait(_ band: Band) async {
-        guard !link.phase.isBusy else { return }
-        start(band, .sync)
-        try? await Task.sleep(for: .milliseconds(300))
-        while link.phase.isBusy { try? await Task.sleep(for: .milliseconds(300)) }
     }
 
     private func record(_ id: UUID, _ draft: SampleDraft) {

@@ -12,7 +12,6 @@ struct FreebandApp: App {
         // the held session there is no window, and the Bluetooth manager must exist at launch
         // (docs/STAY-CONNECTED.md section 3).
         _ = AppSession.shared
-        AppModel.registerBackgroundRefresh()
     }
 
     var body: some Scene {
@@ -82,13 +81,9 @@ struct RootView: View {
             if phase == .background { model.enterBackground() }
             if phase == .active {
                 model.refreshSharedLocation()
-                autoSync()
-                // A held session waiting out a retry opens now (after the sync, if one started).
+                // A held session waiting out a retry opens now.
                 model.updateHold()
             }
-        }
-        .onChange(of: link.bluetooth) { _, state in
-            if state == .poweredOn { autoSync() }
         }
         .onChange(of: selectedBand) { model.updateHold() }
         .onChange(of: bands.count) { model.updateHold() }
@@ -109,15 +104,6 @@ struct RootView: View {
             }
         }
         .onAppear(perform: applyDebugScreen)
-    }
-
-    /// Plan section 4: sync on open when the last sync is over 15 minutes old.
-    private func autoSync() {
-        #if DEBUG
-        if DemoData.variant(ProcessInfo.processInfo.arguments) != nil { return }
-        #endif
-        guard !session.isDemo else { return }
-        model.autoSyncIfNeeded(band, onboarded: onboarded)
     }
 
     private func applyDebugScreen() {

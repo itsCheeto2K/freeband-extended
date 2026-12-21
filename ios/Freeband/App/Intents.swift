@@ -38,21 +38,6 @@ struct SendToBandIntent: AppIntent {
     }
 }
 
-struct SyncBandIntent: AppIntent {
-    static var title: LocalizedStringResource = "Sync band"
-    static var description = IntentDescription("Reads today's data and the band's records.")
-    static var openAppWhenRun = true
-
-    @MainActor
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        guard let model = AppModel.shared, let band = model.selectedBand() else {
-            return .result(dialog: "There's no band in Freeband yet.")
-        }
-        model.start(band, .sync)
-        return .result(dialog: "Syncing.")
-    }
-}
-
 struct FreebandShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(intent: FindBandIntent(),
@@ -61,8 +46,5 @@ struct FreebandShortcuts: AppShortcutsProvider {
         AppShortcut(intent: SendToBandIntent(),
                     phrases: ["Send a message to my band with \(.applicationName)"],
                     shortTitle: "Send to band", systemImageName: "text.bubble")
-        AppShortcut(intent: SyncBandIntent(),
-                    phrases: ["Sync my band with \(.applicationName)"],
-                    shortTitle: "Sync band", systemImageName: "arrow.triangle.2.circlepath")
     }
 }

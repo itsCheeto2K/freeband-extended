@@ -40,24 +40,10 @@ extension AppModel {
         }
     }
 
-    func scheduleBackgroundRefresh() {
-        guard !isDemo else { return }
-        let request = BGAppRefreshTaskRequest(identifier: Self.backgroundRefreshID)
-        request.earliestBeginDate = Date().addingTimeInterval(Self.backgroundSyncAfter)
-        try? BGTaskScheduler.shared.submit(request)
-    }
+    func scheduleBackgroundRefresh() { }
 
-    /// With Stay connected on, Bluetooth events wake the app: the held session opening (the band
-    /// came back in range) and the band reporting a change (put on, woke up, on the charger).
-    /// Each is a chance to sync before the user opens the app.
-    func watchHeldSession() {
-        link.$holdState.removeDuplicates().filter { $0 == .connected }
-            .sink { [weak self] _ in Task { await self?.backgroundSync("held session opened") } }
-            .store(in: &watchers)
-        link.$deviceState.dropFirst().removeDuplicates()
-            .sink { [weak self] _ in Task { await self?.backgroundSync("band state changed") } }
-            .store(in: &watchers)
-    }
+    /// Health/activity background sync is disabled; held session only keeps BLE ready for navigation alerts.
+    func watchHeldSession() { }
 
     /// Health/activity background sync is intentionally disabled so the BLE link stays free
     /// for active navigation turn alerts on Redmi Watch 5 Active.
