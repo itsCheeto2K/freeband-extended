@@ -1,0 +1,84 @@
+name: Valhalla Vietnam PoC Benchmark
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/valhalla-poc-benchmark.yml'
+
+jobs:
+  valhalla-benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout freeband-extended
+        uses: actions/checkout@v4
+        with:
+          path: freeband-extended
+
+      - name: Checkout freeband-valhalla-vn (HF Space repo)
+        run: git clone https://huggingface.co/spaces/cheeto2k/freeband-valhalla-vn freeband-valhalla-vn
+
+      - name: Run FastAPI gateway unit tests
+        working-directory: freeband-valhalla-vn
+        run: |
+          python3 -m pip install -r requirements.txt
+          python3 -m pytest -v
+
+      - name: Build FastAPI gateway Docker image
+        working-directory: freeband-valhalla-vn
+        run: docker compose build gateway
+
+      - name: Download Vietnam OSM extract & measure size
+        working-directory: freeband-valhalla-vn
+        run: |
+          bash scripts/download_vietnam_osm.sh
+          stat -c "download_bytes=%s modified=%y" custom_files/vietnam-latest.osm.pbf | tee ../osm_meta.txt
+
+      - name: Build Valhalla Vietnam routing graph (separated from serving)
+        working-directory: freeband-valhalla-vn
+        run: |
+          START_TS=$(date +%s)
+          bash scripts/build_graph.sh
+          END_TS=$(date +%s)
+          echo "graph_build_seconds=$((END_TS - START_TS))" | tee -a ../osm_meta.txt
+          du -sh custom_files/valhalla_tiles custom_files/ | tee -a ../osm_meta.txt
+
+      - name: Start Valhalla + FastAPI gateway and wait for health
+        working-directory: freeband-valhalla-vn
+        run: |
+          docker compose up -d
+          for i in $(seq 1 60); do
+            RESP=$(curl -s http://127.0.0.1:7860/health || true)
+            echo "Attempt $i: $RESP"
+            if echo "$RESP" | grep -q '"valhalla_status":"ok"'; then
+              echo "$RESP" > ../health.json
+              break
+            fi
+            sleep 3
+          done
+          docker stats --no-stream | tee ../docker_stats_idle.txt
+
+      - name: Run 30-case Vietnam motorcycle benchmark (via gateway :7860)
+        run: |
+          python3 freeband-extended/poc/valhalla/scripts/benchmark_30_cases.py \
+            --url http://127.0.0.1:7860 \
+            --out benchmark_results.json
+          docker stats --no-stream | tee docker_stats_after.txt
+
+      - name: Tear down containers
+        if: always()
+        working-directory: freeband-valhalla-vn
+        run: docker compose down -v
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Valhalla-PoC-Benchmark
+          path: |
+            osm_meta.txt
+            health.json
+            docker_stats_idle.txt
+            docker_stats_after.txt
+            benchmark_results.json
