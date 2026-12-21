@@ -35,6 +35,19 @@ struct RoutePreviewSheet: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text("Tùy chọn thông báo đồng hồ"))
+
+                if coordinator.destination != nil {
+                    ShareLink(item: coordinator.shareJourneyText) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(MapSearchTheme.chipText)
+                            .frame(width: 32, height: 32)
+                            .background(Circle().fill(PlaceDetailTheme.iconButtonBackground))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text("Chia sẻ hành trình"))
+                }
+
                 Button(action: onClose) {
                     Image(systemName: "xmark")
                         .font(.system(size: 14, weight: .bold))
@@ -101,16 +114,37 @@ struct RoutePreviewSheet: View {
             )
             .padding(.horizontal, 16)
 
-            if showsWatchAlertOptions {
-                WatchAlertSettingsCard(engine: coordinator.alertEngine)
+            if showsWatchAlertOptions || (coordinator.selectedRoute != nil && !coordinator.isLoadingRoutes) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if showsWatchAlertOptions {
+                            WatchAlertSettingsCard(engine: coordinator.alertEngine)
+                        }
+
+                        if coordinator.routeOptions.count > 1 && !coordinator.isLoadingRoutes {
+                            RouteAlternativesList(
+                                options: coordinator.routeOptions,
+                                selectedID: coordinator.selectedRouteOption?.id,
+                                onSelect: { id in
+                                    coordinator.selectRoute(id: id)
+                                }
+                            )
+                        }
+
+                        if let route = coordinator.selectedRoute, !coordinator.isLoadingRoutes {
+                            RouteStepsList(steps: route.steps)
+                        }
+                    }
                     .padding(.horizontal, 16)
                     .padding(.top, 4)
+                    .padding(.bottom, 16)
+                }
+            } else {
+                Spacer(minLength: 8)
             }
-
-            Spacer(minLength: 8)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .presentationDetents([.fraction(0.37), .medium], selection: $presentationDetent)
+        .presentationDetents([.fraction(0.37), .medium, .large], selection: $presentationDetent)
         .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         .presentationDragIndicator(.visible)
         .presentationCornerRadius(24)

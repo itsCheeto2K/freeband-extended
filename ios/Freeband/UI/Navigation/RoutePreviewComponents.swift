@@ -5,6 +5,8 @@ import SwiftUI
 struct RouteEndpointPanel: View {
     let originName: String
     let destinationName: String
+    let onTapOrigin: () -> Void
+    let onTapDestination: () -> Void
     let onSwap: () -> Void
     let onBack: () -> Void
 
@@ -40,23 +42,45 @@ struct RouteEndpointPanel: View {
             }
             .frame(width: 16)
 
-            // Two text rows separated by divider
+            // Two tappable endpoint rows separated by divider
             VStack(alignment: .leading, spacing: 0) {
-                Text(originName)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(MapSearchTheme.chipText)
-                    .lineLimit(1)
+                Button(action: onTapOrigin) {
+                    HStack(spacing: 6) {
+                        Text(originName)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(MapSearchTheme.chipText)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Image(systemName: "pencil")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(MapSearchTheme.secondaryText)
+                    }
                     .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Đổi điểm xuất phát"))
 
                 Rectangle()
                     .fill(MapSearchTheme.divider)
                     .frame(height: 0.7)
 
-                Text(destinationName)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(MapSearchTheme.chipText)
-                    .lineLimit(1)
+                Button(action: onTapDestination) {
+                    HStack(spacing: 6) {
+                        Text(destinationName)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(MapSearchTheme.chipText)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Image(systemName: "pencil")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(MapSearchTheme.secondaryText)
+                    }
                     .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Đổi điểm đến"))
             }
 
             Button(action: onSwap) {
@@ -161,6 +185,136 @@ struct RoutePreferencesView: View {
             )
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// Selectable comparison list of all deduplicated route alternatives in the expanded Route Preview sheet.
+struct RouteAlternativesList: View {
+    let options: [RouteOption]
+    let selectedID: String?
+    let onSelect: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Các tuyến đường (\(options.count))")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(MapSearchTheme.secondaryText)
+
+            ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
+                let isSelected = option.id == selectedID
+                Button {
+                    onSelect(option.id)
+                } label: {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(NavigationCoordinator.formatDuration(option.route.expectedTravelTime))
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(isSelected ? PlaceDetailTheme.brightTeal : MapSearchTheme.chipText)
+                                Text("(\(NavigationCoordinator.formatDistance(option.route.distance)))")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(MapSearchTheme.secondaryText)
+                                if index == 0 {
+                                    Text("Đề xuất")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(PlaceDetailTheme.brightTealText)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(PlaceDetailTheme.brightTeal))
+                                }
+                            }
+                            if !option.route.name.isEmpty {
+                                Text("Qua \(option.route.name)")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(MapSearchTheme.secondaryText)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 18))
+                            .foregroundStyle(isSelected ? PlaceDetailTheme.brightTeal : MapSearchTheme.secondaryText)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(PlaceDetailTheme.cardBackground)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(isSelected ? PlaceDetailTheme.brightTeal.opacity(0.6) : Color.clear, lineWidth: 1.2)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
+/// Turn-by-turn maneuver preview list rendered inside the expanded Route Preview sheet.
+struct RouteStepsList: View {
+    let steps: [MKRoute.Step]
+
+    private var visibleSteps: [MKRoute.Step] {
+        steps.filter { !$0.instructions.isEmpty }
+    }
+
+    var body: some View {
+        if !visibleSteps.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Các chặng đường")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(MapSearchTheme.secondaryText)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(visibleSteps.enumerated()), id: \.offset) { idx, step in
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: Self.maneuverIcon(for: step.instructions))
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(PlaceDetailTheme.brightTeal)
+                                .frame(width: 24, height: 24)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(step.instructions)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(MapSearchTheme.chipText)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if step.distance > 0 {
+                                    Text(NavigationCoordinator.formatDistance(step.distance))
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(MapSearchTheme.secondaryText)
+                                }
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 9)
+
+                        if idx < visibleSteps.count - 1 {
+                            Divider()
+                                .overlay(MapSearchTheme.divider)
+                                .padding(.leading, 36)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(PlaceDetailTheme.cardBackground)
+                )
+            }
+        }
+    }
+
+    private static func maneuverIcon(for instruction: String) -> String {
+        let lower = instruction.lowercased()
+        if lower.contains("trái") || lower.contains("left") { return "arrow.turn.up.left" }
+        if lower.contains("phải") || lower.contains("right") { return "arrow.turn.up.right" }
+        if lower.contains("quay đầu") || lower.contains("u-turn") { return "arrow.uturn.left" }
+        if lower.contains("vòng xuyến") || lower.contains("roundabout") { return "arrow.triangle.2.circlepath" }
+        if lower.contains("đích") || lower.contains("destination") || lower.contains("arrive") { return "mappin.circle.fill" }
+        return "arrow.up"
     }
 }
 
@@ -275,5 +429,135 @@ struct RouteETALabel: View {
                 )
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// Selectable comparison list of all deduplicated route alternatives in the expanded Route Preview sheet.
+struct RouteAlternativesList: View {
+    let options: [RouteOption]
+    let selectedID: String?
+    let onSelect: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Các tuyến đường (\(options.count))")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(MapSearchTheme.secondaryText)
+
+            ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
+                let isSelected = option.id == selectedID
+                Button {
+                    onSelect(option.id)
+                } label: {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(NavigationCoordinator.formatDuration(option.route.expectedTravelTime))
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(isSelected ? PlaceDetailTheme.brightTeal : MapSearchTheme.chipText)
+                                Text("(\(NavigationCoordinator.formatDistance(option.route.distance)))")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(MapSearchTheme.secondaryText)
+                                if index == 0 {
+                                    Text("Đề xuất")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(PlaceDetailTheme.brightTealText)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(PlaceDetailTheme.brightTeal))
+                                }
+                            }
+                            if !option.route.name.isEmpty {
+                                Text("Qua \(option.route.name)")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(MapSearchTheme.secondaryText)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 18))
+                            .foregroundStyle(isSelected ? PlaceDetailTheme.brightTeal : MapSearchTheme.secondaryText)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(PlaceDetailTheme.cardBackground)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(isSelected ? PlaceDetailTheme.brightTeal.opacity(0.6) : Color.clear, lineWidth: 1.2)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
+/// Turn-by-turn maneuver preview list rendered inside the expanded Route Preview sheet.
+struct RouteStepsList: View {
+    let steps: [MKRoute.Step]
+
+    private var visibleSteps: [MKRoute.Step] {
+        steps.filter { !$0.instructions.isEmpty }
+    }
+
+    var body: some View {
+        if !visibleSteps.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Các chặng đường")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(MapSearchTheme.secondaryText)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(visibleSteps.enumerated()), id: \.offset) { idx, step in
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: Self.maneuverIcon(for: step.instructions))
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(PlaceDetailTheme.brightTeal)
+                                .frame(width: 24, height: 24)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(step.instructions)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(MapSearchTheme.chipText)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if step.distance > 0 {
+                                    Text(NavigationCoordinator.formatDistance(step.distance))
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(MapSearchTheme.secondaryText)
+                                }
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 9)
+
+                        if idx < visibleSteps.count - 1 {
+                            Divider()
+                                .overlay(MapSearchTheme.divider)
+                                .padding(.leading, 36)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(PlaceDetailTheme.cardBackground)
+                )
+            }
+        }
+    }
+
+    private static func maneuverIcon(for instruction: String) -> String {
+        let lower = instruction.lowercased()
+        if lower.contains("trái") || lower.contains("left") { return "arrow.turn.up.left" }
+        if lower.contains("phải") || lower.contains("right") { return "arrow.turn.up.right" }
+        if lower.contains("quay đầu") || lower.contains("u-turn") { return "arrow.uturn.left" }
+        if lower.contains("vòng xuyến") || lower.contains("roundabout") { return "arrow.triangle.2.circlepath" }
+        if lower.contains("đích") || lower.contains("destination") || lower.contains("arrive") { return "mappin.circle.fill" }
+        return "arrow.up"
     }
 }

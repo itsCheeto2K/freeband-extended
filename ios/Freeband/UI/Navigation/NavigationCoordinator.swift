@@ -103,6 +103,7 @@ final class NavigationCoordinator: ObservableObject {
     let alertEngine = WatchNavigationAlertEngine()
 
     private var routeTask: Task<Void, Never>?
+    private var etaPrefetchTask: Task<Void, Never>?
     private var rerouteTask: Task<Void, Never>?
     private var lastAlertKey: String?
     private var offRouteCount = 0
@@ -174,6 +175,7 @@ final class NavigationCoordinator: ObservableObject {
         self.mode = .routePreview
         self.modeETAs = [:]
         calculateRoutes(userLocation: userLocation)
+        prefetchModeETAs(userLocation: userLocation)
     }
 
     func enterRoutePreview(
@@ -190,14 +192,31 @@ final class NavigationCoordinator: ObservableObject {
         self.mode = .routePreview
         self.modeETAs = [:]
         calculateRoutes(userLocation: userLocation)
+        prefetchModeETAs(userLocation: userLocation)
+    }
+
+    func updateOrigin(_ origin: MapPlaceResult?, userLocation: CLLocation?) {
+        customOrigin = origin
+        modeETAs = [:]
+        calculateRoutes(userLocation: userLocation)
+        prefetchModeETAs(userLocation: userLocation)
+    }
+
+    func updateDestination(_ newDestination: MapPlaceResult, userLocation: CLLocation?) {
+        destination = newDestination
+        modeETAs = [:]
+        calculateRoutes(userLocation: userLocation)
+        prefetchModeETAs(userLocation: userLocation)
     }
 
     func swapEndpoints(userLocation: CLLocation?) {
         guard let currentDest = destination else { return }
+        modeETAs = [:]
         if let origin = customOrigin {
             customOrigin = currentDest
             destination = origin
             calculateRoutes(userLocation: userLocation)
+            prefetchModeETAs(userLocation: userLocation)
         } else if let gps = userLocation {
             customOrigin = currentDest
             destination = MapPlaceResult(
@@ -210,6 +229,7 @@ final class NavigationCoordinator: ObservableObject {
                 )
             )
             calculateRoutes(userLocation: userLocation)
+            prefetchModeETAs(userLocation: userLocation)
         }
     }
 
@@ -233,6 +253,59 @@ final class NavigationCoordinator: ObservableObject {
     func selectRoute(id: String) {
         guard routeOptions.contains(where: { $0.id == id }) else { return }
         selectedRouteID = id
+    }
+
+    /// Selects the closest route polyline to a tapped map coordinate when within a span-aware tolerance.
+    func selectNearestRoute(to coordinate: CLLocationCoordinate2D, visibleSpan: MKCoordinateSpan?) {
+        guard routeOptions.count > 1 else { return }
+        let spanMeters = max((visibleSpan?.latitudeDelta ?? 0.03) * 111_320, 400)
+        let maxTapDistance = min(max(spanMeters * 0.045, 35), 450)
+
+        var bestOption: RouteOption?
+        var bestDistance = CLLocationDistance.greatestFiniteMagnitude
+        for option in routeOptions {
+            let d = Self.minimumDistance(from: coordinate, to: option.route.polyline)
+            if d < bestDistance {
+                bestDistance = d
+                bestOption = option
+            }
+        }
+        if let bestOption, bestDistance <= maxTapDistance {
+            selectedRouteID = bestOption.id
+        }
+    }
+
+    /// Pre-fetches lightweight ETAs for non-active transport modes so mode chips show live estimates.
+    private func prefetchModeETAs(userLocation: CLLocation?) {
+        etaPrefetchTask?.cancel()
+        guard let dest = destination,
+              let originCoord = customOrigin?.coordinate ?? userLocation?.coordinate else {
+            return
+        }
+        let activeMode = transportMode
+        let otherModes = PlaceTransportMode.allCases.filter { $0 != activeMode }
+        etaPrefetchTask = Task { [weak self] in
+            guard let self else { return }
+            await withTaskGroup(of: (PlaceTransportMode, String?).self) { group in
+                for mode in otherModes {
+                    let req = self.makeRequest(origin: originCoord, destination: dest.coordinate, mode: mode, alternates: false)
+                    group.addTask {
+                        do {
+                            let eta = try await MKDirections(request: req).calculateETA()
+                            return (mode, Self.formatDuration(eta.expectedTravelTime))
+                        } catch {
+                            return (mode, nil)
+                        }
+                    }
+                }
+                for await (mode, formatted) in group {
+                    guard !Task.isCancelled else { return }
+                    if let formatted {
+                        self.modeETAs[mode] = formatted
+                    }
+                }
+            }
+        }
     }
 
     func calculateRoutes(userLocation: CLLocation?) {
@@ -407,16 +480,19 @@ final class NavigationCoordinator: ObservableObject {
 
     func exitRoutePreview(returnToDetail: Bool) {
         routeTask?.cancel()
+        etaPrefetchTask?.cancel()
         isLoadingRoutes = false
         routeOptions = []
         selectedRouteID = nil
         routeError = nil
         customOrigin = nil
+        modeETAs = [:]
         mode = returnToDetail ? .placeDetail : .exploring
     }
 
     func stopNavigation() {
         routeTask?.cancel()
+        etaPrefetchTask?.cancel()
         rerouteTask?.cancel()
         activeRoute = nil
         routeOptions = []
@@ -568,6 +644,24 @@ final class NavigationCoordinator: ObservableObject {
         if let encoded = try? JSONEncoder().encode(savedTrips) {
             UserDefaults.standard.set(encoded, forKey: Self.savedTripsKey)
         }
+    }
+
+    var shareJourneyText: String {
+        let originName = customOrigin?.name ?? "Vị trí của bạn"
+        let destName = destination?.name ?? "Điểm đến"
+        let routeSummary: String
+        if let route = selectedRoute {
+            routeSummary = "\(Self.formatDuration(route.expectedTravelTime)) (\(Self.formatDistance(route.distance)))"
+        } else {
+            routeSummary = transportMode.title
+        }
+        var text = "Hành trình Freeband (\(transportMode.title)): \(originName) -> \(destName) • \(routeSummary)"
+        if let dest = destination {
+            let lat = String(format: "%.6f", dest.coordinate.latitude)
+            let lon = String(format: "%.6f", dest.coordinate.longitude)
+            text += "\nhttps://maps.apple.com/?daddr=\(lat),\(lon)"
+        }
+        return text
     }
 
     // MARK: - Formatting & Geometry

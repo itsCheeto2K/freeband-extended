@@ -21,9 +21,15 @@ struct NavigationMapView: View {
 
     @State private var position: MapCameraPosition = .automatic
     @State private var selectedMapFeature: MapFeature?
+    private enum RouteSearchTarget {
+        case origin
+        case destination
+    }
+
     @State private var isSearchPresented = false
     @State private var isSearchCoverPresented = false
     @State private var searchFromVoice = false
+    @State private var routeSearchTarget: RouteSearchTarget?
     @State private var isLayersPresented = false
     @State private var isSavedPlacesPresented = false
     @State private var currentCamera: MapCamera?
@@ -190,6 +196,15 @@ struct NavigationMapView: View {
                         }
                     }
             )
+            .onTapGesture { point in
+                guard nav.mode == .routePreview,
+                      let coordinate = proxy.convert(point, from: .local) else {
+                    return
+                }
+                withAnimation(overlayAnimation) {
+                    nav.selectNearestRoute(to: coordinate, visibleSpan: searchModel.currentRegion?.span)
+                }
+            }
             .ignoresSafeArea(edges: .top)
             } // MapReader
 
@@ -333,6 +348,12 @@ struct NavigationMapView: View {
                     RouteEndpointPanel(
                         originName: nav.customOrigin?.name ?? "Vị trí của bạn",
                         destinationName: nav.destination?.name ?? "Điểm đến",
+                        onTapOrigin: {
+                            openRouteEndpointSearch(.origin)
+                        },
+                        onTapDestination: {
+                            openRouteEndpointSearch(.destination)
+                        },
                         onSwap: {
                             nav.swapEndpoints(userLocation: location.lastLocation)
                         },
@@ -436,9 +457,9 @@ struct NavigationMapView: View {
         }
         .sheet(
             isPresented: Binding(
-                get: { nav.mode == .routePreview },
+                get: { nav.mode == .routePreview && !isSearchPresented },
                 set: { presented in
-                    if !presented && nav.mode == .routePreview {
+                    if !presented && nav.mode == .routePreview && !isSearchPresented {
                         withAnimation(overlayAnimation) {
                             nav.exitRoutePreview(returnToDetail: placeVM.selectedPlace != nil)
                         }
@@ -469,22 +490,30 @@ struct NavigationMapView: View {
                 // Restores PlaceDetailSheet (if nav.mode == .placeDetail) without resetting camera or POI
                 isSearchPresented = false
                 searchFromVoice = false
+                routeSearchTarget = nil
             }
         ) {
             SearchOverlay(
                 searchModel: searchModel,
                 focusOnVoice: searchFromVoice,
                 onClose: {
+                    routeSearchTarget = nil
                     isSearchCoverPresented = false
                 },
                 onSelectResult: { place in
                     if let place {
-                        openPlaceDetail(place)
+                        if let target = routeSearchTarget {
+                            applyRouteEndpointSelection(place, target: target)
+                        } else {
+                            openPlaceDetail(place)
+                        }
                     }
+                    routeSearchTarget = nil
                     isSearchCoverPresented = false
                 },
                 onSelectCategory: { category in
                     // Never auto-select first POI or teleport camera (BUG-021)
+                    routeSearchTarget = nil
                     isSearchCoverPresented = false
                     searchModel.toggleCategory(
                         category,
@@ -493,6 +522,7 @@ struct NavigationMapView: View {
                     )
                 },
                 onImportGoogleMaps: { imported in
+                    routeSearchTarget = nil
                     isSearchCoverPresented = false
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
                         handleExternalImport(imported)
@@ -535,6 +565,16 @@ struct NavigationMapView: View {
             )
         }
         .lookAroundViewer(isPresented: $isLookAroundPresented, initialScene: lookAroundScene)
+        .onChange(of: nav.routeOptions.map(\.id)) { _, _ in
+            if nav.mode == .routePreview {
+                fitCameraToRoutePreview()
+            }
+        }
+        .onChange(of: nav.selectedRouteID) { _, _ in
+            if nav.mode == .routePreview {
+                fitCameraToRoutePreview()
+            }
+        }
         .onChange(of: location.lastLocation) { _, newLocation in
             guard let newLocation else { return }
             if nav.mode == .activeNavigation {
@@ -674,6 +714,7 @@ struct NavigationMapView: View {
 
     private func openSearch(voice: Bool) {
         let wasShowingSheet = (nav.mode == .placeDetail && placeVM.selectedPlace != nil)
+        routeSearchTarget = nil
         searchFromVoice = voice
         // Immediately hide PlaceDetailSheet via binding guard without clearing selectedPlace (BUG-001)
         isSearchPresented = true
@@ -686,6 +727,28 @@ struct NavigationMapView: View {
             }
         } else {
             isSearchCoverPresented = true
+        }
+    }
+
+    private func openRouteEndpointSearch(_ target: RouteSearchTarget) {
+        routeSearchTarget = target
+        searchFromVoice = false
+        isSearchPresented = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+            if isSearchPresented {
+                isSearchCoverPresented = true
+            }
+        }
+    }
+
+    private func applyRouteEndpointSelection(_ place: MapPlaceResult, target: RouteSearchTarget) {
+        switch target {
+        case .origin:
+            nav.updateOrigin(place, userLocation: location.lastLocation)
+        case .destination:
+            searchModel.selectedPlace = place
+            placeVM.select(place: place)
+            nav.updateDestination(place, userLocation: location.lastLocation)
         }
     }
 
