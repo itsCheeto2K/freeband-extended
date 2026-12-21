@@ -232,7 +232,6 @@ private struct TodayContent: View {
             .animation(FBMotion.standard, value: router.isFinding)
         }
         .fbScreen()
-        .refreshable { await model.syncAndWait(band) }
         .toolbar(.hidden, for: .navigationBar)
     }
 
