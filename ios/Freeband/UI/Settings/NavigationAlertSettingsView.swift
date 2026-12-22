@@ -54,6 +54,7 @@ struct NavigationAlertSettingsView: View {
     @State private var dispatchNote: String?
     @State private var copiedNotice = false
     @State private var results: [String: ArrowCompatibilityRecord] = Self.loadResults()
+    @State private var overrides: [String: ManeuverGlyphConfiguration] = NavigationArrowRegistry.loadOverrides()
 
     private static let resultsKey = "freeband.watch.arrowCompatResults"
 
@@ -69,7 +70,8 @@ struct NavigationAlertSettingsView: View {
         WatchNotificationFormatter.formatPreviewOrTest(
             distanceMeters: 50,
             maneuver: selectedManeuver,
-            style: selectedStyle
+            style: selectedStyle,
+            overrides: overrides
         )
     }
 
@@ -77,6 +79,7 @@ struct NavigationAlertSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: FBSpace.l) {
                 arrowStyleSection
+                perManeuverOverrideSection
                 previewSection
                 individualTestSection
                 batchTestSection
@@ -91,6 +94,62 @@ struct NavigationAlertSettingsView: View {
         .fbScreen()
         .navigationTitle("Thông báo điều hướng")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var perManeuverOverrideSection: some View {
+        VStack(alignment: .leading, spacing: FBSpace.xs) {
+            SectionHeader(title: "Tùy chỉnh từng hướng (Hybrid)")
+            ListCard {
+                ForEach(Array(NavigationManeuverKind.allCases.enumerated()), id: \.element.id) { idx, kind in
+                    let effective = NavigationArrowRegistry.resolvedSymbol(for: kind, globalStyle: selectedStyle, overrides: overrides)
+                    let candidates = NavigationArrowRegistry.candidateGlyphs(for: kind)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(kind.vietnameseInstruction)
+                                .textStyle(.body)
+                                .foregroundStyle(.textPrimary)
+                            Spacer()
+                            Menu {
+                                Button("Tự động (\(NavigationArrowRegistry.symbol(for: kind, style: selectedStyle)))") {
+                                    overrides.removeValue(forKey: kind.rawValue)
+                                    NavigationArrowRegistry.saveOverrides(overrides)
+                                }
+                                Button("Unicode (\(NavigationArrowRegistry.symbol(for: kind, style: .unicode)))") {
+                                    overrides[kind.rawValue] = ManeuverGlyphConfiguration(mode: .unicode, customSymbol: nil)
+                                    NavigationArrowRegistry.saveOverrides(overrides)
+                                }
+                                Button("Emoji (\(NavigationArrowRegistry.symbol(for: kind, style: .emoji)))") {
+                                    overrides[kind.rawValue] = ManeuverGlyphConfiguration(mode: .emoji, customSymbol: nil)
+                                    NavigationArrowRegistry.saveOverrides(overrides)
+                                }
+                                Button("Text Only (Không mũi tên)") {
+                                    overrides[kind.rawValue] = ManeuverGlyphConfiguration(mode: .textOnly, customSymbol: nil)
+                                    NavigationArrowRegistry.saveOverrides(overrides)
+                                }
+                                ForEach(candidates, id: \.self) { cand in
+                                    Button("Chọn \(cand) (\(NavigationArrowRegistry.codePoints(of: cand)))") {
+                                        overrides[kind.rawValue] = ManeuverGlyphConfiguration(mode: .customSymbol, customSymbol: cand)
+                                        NavigationArrowRegistry.saveOverrides(overrides)
+                                    }
+                                }
+                            } label: {
+                                Text(effective.isEmpty ? "Text Only" : effective)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(Capsule().fill(Color.black.opacity(0.18)))
+                            }
+                        }
+                        .padding(.horizontal, FBSpace.m)
+                        .padding(.vertical, 8)
+                        if idx < NavigationManeuverKind.allCases.count - 1 {
+                            Rectangle().fill(.hairline).frame(height: FBStroke.hairline).padding(.leading, FBSpace.m)
+                        }
+                    }
+                }
+            }
+            Footnote("Ghi đè riêng cho từng hướng chưa hỗ trợ Unicode trên đồng hồ (ví dụ Quay đầu, Vòng xoay, Bắt đầu).")
+        }
     }
 
     // MARK: - 5.1 Kiểu mũi tên
@@ -205,8 +264,11 @@ struct NavigationAlertSettingsView: View {
                 batchRow("Kiểm thử Decorative Arrow", icon: "sparkles") {
                     startBatch(title: "Decorative Arrow", items: makeBatchItems(for: .decorative))
                 }
-                batchRow("So sánh mũi tên phải (➡️ / ➡ / → / ➜)", icon: "arrow.left.and.right", last: true) {
+                batchRow("So sánh mũi tên phải (➡️ / ➡ / → / ➜)", icon: "arrow.left.and.right") {
                     startBatch(title: "So sánh mũi tên phải", items: makeRightArrowComparisonItems())
+                }
+                batchRow("Kiểm thử ký tự thay thế (Hybrid Matrix)", icon: "checklist", last: true) {
+                    startBatch(title: "Hybrid Candidate Matrix", items: makeHybridCandidateItems())
                 }
             }
         }
@@ -387,6 +449,32 @@ struct NavigationAlertSettingsView: View {
         }
     }
 
+    private func makeHybridCandidateItems() -> [ArrowTestItem] {
+        let targets: [NavigationManeuverKind] = [.uTurnLeft, .uTurnRight, .roundabout, .roundaboutExit, .navigationStarted]
+        var items: [ArrowTestItem] = []
+        for kind in targets {
+            for cand in NavigationArrowRegistry.candidateGlyphs(for: kind) {
+                let cp = NavigationArrowRegistry.codePoints(of: cand)
+                items.append(
+                    ArrowTestItem(
+                        id: "hybrid-\(kind.rawValue)-\(cp)",
+                        styleLabel: "Hybrid",
+                        maneuverLabel: kind.vietnameseInstruction,
+                        symbol: cand,
+                        codePoints: cp,
+                        message: WatchNotificationFormatter.formatPreviewOrTest(
+                            distanceMeters: kind == .uTurnLeft || kind == .uTurnRight ? 80 : 150,
+                            maneuver: kind,
+                            style: .unicode,
+                            symbolOverride: cand
+                        )
+                    )
+                )
+            }
+        }
+        return items
+    }
+
     private func buildMarkdownReport() -> String {
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
         let deviceName = activeBand?.shortName ?? "Redmi Watch 5 Active (Chưa chọn)"
@@ -406,6 +494,7 @@ struct NavigationAlertSettingsView: View {
             + makeBatchItems(for: .unicode)
             + makeBatchItems(for: .decorative)
             + makeRightArrowComparisonItems()
+            + makeHybridCandidateItems()
 
         for item in allItems {
             let rec = results[item.id] ?? ArrowCompatibilityRecord(verdict: .notTested, note: "")

@@ -73,8 +73,94 @@ enum NavigationManeuverKind: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-/// Centralized arrow glyph registry + UTF-8 / Unicode inspection helpers.
+/// Per-maneuver override mode allowing Unicode, Emoji, Text Only, or a tested candidate glyph.
+enum ManeuverGlyphOverrideMode: String, Codable, CaseIterable, Identifiable {
+    case auto
+    case unicode
+    case emoji
+    case textOnly
+    case customSymbol
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "Tự động (theo kiểu chung)"
+        case .unicode: return "Unicode"
+        case .emoji: return "Emoji"
+        case .textOnly: return "Text Only"
+        case .customSymbol: return "Ký tự đã chọn"
+        }
+    }
+}
+
+struct ManeuverGlyphConfiguration: Codable, Equatable {
+    var mode: ManeuverGlyphOverrideMode
+    var customSymbol: String?
+}
+
+/// Centralized arrow glyph registry + hybrid per-maneuver overrides + UTF-8 helpers.
 enum NavigationArrowRegistry {
+    static let overridesStorageKey = "freeband.watch.maneuverOverrides"
+
+    static func loadOverrides() -> [String: ManeuverGlyphConfiguration] {
+        guard let data = UserDefaults.standard.data(forKey: overridesStorageKey),
+              let decoded = try? JSONDecoder().decode([String: ManeuverGlyphConfiguration].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    static func saveOverrides(_ overrides: [String: ManeuverGlyphConfiguration]) {
+        if let data = try? JSONEncoder().encode(overrides) {
+            UserDefaults.standard.set(data, forKey: overridesStorageKey)
+        }
+    }
+
+    /// Resolves the effective glyph for a maneuver, giving per-maneuver overrides precedence over `globalStyle`.
+    static func resolvedSymbol(
+        for maneuver: NavigationManeuverKind,
+        globalStyle: NavigationArrowStyle,
+        overrides: [String: ManeuverGlyphConfiguration] = loadOverrides()
+    ) -> String {
+        guard let config = overrides[maneuver.rawValue] else {
+            return symbol(for: maneuver, style: globalStyle)
+        }
+        switch config.mode {
+        case .auto:
+            return symbol(for: maneuver, style: globalStyle)
+        case .unicode:
+            return symbol(for: maneuver, style: .unicode)
+        case .emoji:
+            return symbol(for: maneuver, style: .emoji)
+        case .textOnly:
+            return ""
+        case .customSymbol:
+            if let custom = config.customSymbol, !custom.isEmpty {
+                return custom
+            }
+            return symbol(for: maneuver, style: globalStyle)
+        }
+    }
+
+    /// Candidate glyphs for physical smartwatch compatibility testing (unverified until user marks PASS).
+    static func candidateGlyphs(for maneuver: NavigationManeuverKind) -> [String] {
+        switch maneuver {
+        case .uTurnLeft:
+            return ["↶", "🔙", "↩️", "⬅️"]
+        case .uTurnRight:
+            return ["↷", "🔙", "↪️", "➡️"]
+        case .roundabout:
+            return ["⟳", "🔄", "🔃"]
+        case .roundaboutExit:
+            return ["↗", "🔄"]
+        case .navigationStarted:
+            return ["▶️", "▶", "🚦", "🧭"]
+        default:
+            return [symbol(for: maneuver, style: .unicode), symbol(for: maneuver, style: .emoji)]
+        }
+    }
+
     static func symbol(for maneuver: NavigationManeuverKind, style: NavigationArrowStyle) -> String {
         switch style {
         case .textOnly:

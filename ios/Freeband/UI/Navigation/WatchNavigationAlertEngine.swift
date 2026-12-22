@@ -98,11 +98,16 @@ enum WatchNotificationFormatter {
         distanceMeters: CLLocationDistance = 50,
         maneuver: NavigationManeuverKind,
         style: NavigationArrowStyle,
+        overrides: [String: ManeuverGlyphConfiguration] = NavigationArrowRegistry.loadOverrides(),
         street: String? = nil,
         symbolOverride: String? = nil
     ) -> WatchAlertMessage {
         let distanceLine = formatWatchDistance(distanceMeters)
-        let symbol = symbolOverride ?? NavigationArrowRegistry.symbol(for: maneuver, style: style)
+        let symbol = symbolOverride ?? NavigationArrowRegistry.resolvedSymbol(
+            for: maneuver,
+            globalStyle: style,
+            overrides: overrides
+        )
         let actionLine = symbol.isEmpty ? maneuver.vietnameseInstruction : "\(symbol) \(maneuver.vietnameseInstruction)"
         let rawStreet = (street ?? maneuver.sampleStreet).trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanStreet = NavigationArrowRegistry.truncateUTF8PreservingGraphemes(rawStreet, maxUTF8Bytes: 72)
@@ -204,7 +209,7 @@ enum WatchNotificationFormatter {
             action = trimmed
         }
 
-        let symbol = kind.map { NavigationArrowRegistry.symbol(for: $0, style: style) } ?? ""
+        let symbol = kind.map { NavigationArrowRegistry.resolvedSymbol(for: $0, globalStyle: style) } ?? ""
         let separators = [" onto ", " vào ", " theo ", " on ", " toward ", " hướng về "]
         for sep in separators {
             if let range = lower.range(of: sep) {

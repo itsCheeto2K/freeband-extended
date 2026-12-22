@@ -597,7 +597,7 @@ final class NavigationCoordinator: ObservableObject {
                 remainingDistance = 0
                 remainingTime = 0
                 pendingWatchAlert = nil
-                let arrSymbol = NavigationArrowRegistry.symbol(for: .arrival, style: WatchNotificationFormatter.currentArrowStyle)
+                let arrSymbol = NavigationArrowRegistry.resolvedSymbol(for: .arrival, globalStyle: WatchNotificationFormatter.currentArrowStyle)
                 let arrLine = arrSymbol.isEmpty ? "Đã đến nơi" : "\(arrSymbol) Đã đến nơi"
                 let msg = WatchNotificationFormatter.formatEvent(
                     key: "arrived-\(dest.id)",
@@ -608,7 +608,7 @@ final class NavigationCoordinator: ObservableObject {
                 return
             }
             if distToDest <= 150 && nearRouteEnd {
-                let arrSymbol = NavigationArrowRegistry.symbol(for: .arrival, style: WatchNotificationFormatter.currentArrowStyle)
+                let arrSymbol = NavigationArrowRegistry.resolvedSymbol(for: .arrival, globalStyle: WatchNotificationFormatter.currentArrowStyle)
                 let appLine = arrSymbol.isEmpty ? "Sắp đến nơi" : "\(arrSymbol) Sắp đến nơi"
                 let msg = WatchNotificationFormatter.formatEvent(
                     key: "approaching-\(dest.id)",
@@ -863,7 +863,7 @@ final class NavigationCoordinator: ObservableObject {
         Self.isAnySessionActive = true
         mode = .activeNavigation
 
-        let startSymbol = NavigationArrowRegistry.symbol(for: .navigationStarted, style: WatchNotificationFormatter.currentArrowStyle)
+        let startSymbol = NavigationArrowRegistry.resolvedSymbol(for: .navigationStarted, globalStyle: WatchNotificationFormatter.currentArrowStyle)
         let startLine1 = startSymbol.isEmpty ? "Bắt đầu điều hướng" : "\(startSymbol) Bắt đầu điều hướng"
         let startMsg = WatchNotificationFormatter.formatEvent(
             key: "start-\(alertEngine.sessionID.uuidString)",

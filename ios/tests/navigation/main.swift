@@ -240,6 +240,31 @@ MainActor.assumeIsolated {
     check(startPreview.body.hasPrefix("▶ Bắt đầu điều hướng"), "Start event must use ▶")
     let arrPreview = WatchNotificationFormatter.formatPreviewOrTest(maneuver: .arrival, style: .unicode)
     check(arrPreview.body.hasPrefix("◎ Đến nơi"), "Arrival event must use ◎")
+
+    // 9. Hybrid per-maneuver overrides, candidate matrix, and UserDefaults persistence
+    let hybridOverrides: [String: ManeuverGlyphConfiguration] = [
+        NavigationManeuverKind.uTurnLeft.rawValue: ManeuverGlyphConfiguration(mode: .customSymbol, customSymbol: "🔙"),
+        NavigationManeuverKind.roundabout.rawValue: ManeuverGlyphConfiguration(mode: .customSymbol, customSymbol: "🔄"),
+        NavigationManeuverKind.uTurnRight.rawValue: ManeuverGlyphConfiguration(mode: .textOnly, customSymbol: nil),
+        NavigationManeuverKind.navigationStarted.rawValue: ManeuverGlyphConfiguration(mode: .customSymbol, customSymbol: "▶️")
+    ]
+    NavigationArrowRegistry.saveOverrides(hybridOverrides)
+    let loadedOverrides = NavigationArrowRegistry.loadOverrides()
+    check(loadedOverrides == hybridOverrides, "Hybrid overrides must persist round-trip in UserDefaults")
+
+    // Normal maneuvers keep Unicode; overridden maneuvers use their override
+    check(NavigationArrowRegistry.resolvedSymbol(for: .right, globalStyle: .unicode, overrides: loadedOverrides) == "→", "Unmodified right turn must retain Unicode →")
+    let uTurnHybrid = WatchNotificationFormatter.formatTurn(key: "hyb1", distanceMeters: 80, rawInstruction: "U-turn left onto Nguyễn Tri Phương", style: .unicode)
+    check(uTurnHybrid.body == "🔙 Quay đầu trái\nNguyễn Tri Phương", "U-turn left override must take precedence over global style")
+    let uRightTextOnly = WatchNotificationFormatter.formatTurn(key: "hyb2", distanceMeters: 80, rawInstruction: "U-turn right onto Hai Bà Trưng", style: .unicode)
+    check(uRightTextOnly.body == "Quay đầu phải\nHai Bà Trưng", "Text-only per-maneuver override must omit arrow symbol")
+    check(NavigationArrowRegistry.codePoints(of: "▶️") == "U+25B6 U+FE0F", "Play button emoji must preserve VS16")
+    check(NavigationArrowRegistry.codePoints(of: "🔙") == "U+1F519", "BACK arrow emoji code point must match")
+    check(NavigationArrowRegistry.codePoints(of: "🔄") == "U+1F504", "Counterclockwise arrows code point must match")
+    check(NavigationArrowRegistry.codePoints(of: "🔃") == "U+1F503", "Clockwise vertical arrows code point must match")
+
+    // Clean up test overrides
+    UserDefaults.standard.removeObject(forKey: NavigationArrowRegistry.overridesStorageKey)
 }
 
 print("PASS: \(passedCount) production Swift navigation assertions passed.")
