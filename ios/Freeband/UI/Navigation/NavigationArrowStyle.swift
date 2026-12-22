@@ -1,0 +1,135 @@
+import Foundation
+
+/// Selectable arrow presentation style for Xiaomi Redmi Watch 5 Active turn notifications.
+/// Presentation-only preference: does not affect route matching, progression, or rerouting.
+enum NavigationArrowStyle: String, Codable, CaseIterable, Identifiable {
+    case emoji
+    case unicode
+    case decorative
+    case textOnly
+
+    var id: String { rawValue }
+    static let storageKey = "freeband.watch.arrowStyle"
+
+    var title: String {
+        switch self {
+        case .emoji: return "Emoji Arrow"
+        case .unicode: return "Unicode Arrow"
+        case .decorative: return "Decorative Arrow"
+        case .textOnly: return "Text Only"
+        }
+    }
+
+    var representativeSymbol: String {
+        switch self {
+        case .emoji: return "➡️"
+        case .unicode: return "→"
+        case .decorative: return "➜"
+        case .textOnly: return "Không sử dụng mũi tên"
+        }
+    }
+}
+
+/// Canonical maneuver categories mapped to candidate arrow symbols per style.
+enum NavigationManeuverKind: String, Codable, CaseIterable, Identifiable {
+    case straight
+    case left
+    case right
+    case slightLeft
+    case slightRight
+    case uTurnLeft
+    case uTurnRight
+    case roundabout
+    case arrival
+
+    var id: String { rawValue }
+
+    var vietnameseInstruction: String {
+        switch self {
+        case .straight: return "Đi thẳng"
+        case .left: return "Rẽ trái"
+        case .right: return "Rẽ phải"
+        case .slightLeft: return "Chếch trái"
+        case .slightRight: return "Chếch phải"
+        case .uTurnLeft: return "Quay đầu trái"
+        case .uTurnRight: return "Quay đầu phải"
+        case .roundabout: return "Vào vòng xoay"
+        case .arrival: return "Đến nơi"
+        }
+    }
+
+    var sampleStreet: String {
+        switch self {
+        case .arrival: return "Điểm đến"
+        default: return "Huỳnh Văn Bánh"
+        }
+    }
+}
+
+/// Centralized arrow glyph registry + UTF-8 / Unicode inspection helpers.
+enum NavigationArrowRegistry {
+    static func symbol(for maneuver: NavigationManeuverKind, style: NavigationArrowStyle) -> String {
+        switch style {
+        case .textOnly:
+            return ""
+        case .emoji:
+            switch maneuver {
+            case .straight: return "⬆️"
+            case .left: return "⬅️"
+            case .right: return "➡️"
+            case .slightLeft: return "↖️"
+            case .slightRight: return "↗️"
+            case .uTurnLeft: return "↩️"
+            case .uTurnRight: return "↪️"
+            case .roundabout: return "🔄"
+            case .arrival: return "🏁"
+            }
+        case .unicode:
+            switch maneuver {
+            case .straight: return "↑"
+            case .left: return "←"
+            case .right: return "→"
+            case .slightLeft: return "↖"
+            case .slightRight: return "↗"
+            case .uTurnLeft: return "↶"
+            case .uTurnRight: return "↷"
+            case .roundabout: return "⟳"
+            case .arrival: return "◎"
+            }
+        case .decorative:
+            switch maneuver {
+            case .straight: return "⬆"
+            case .left: return "⬅"
+            case .right: return "➜"
+            case .slightLeft: return "⬉"
+            case .slightRight: return "⬈"
+            case .uTurnLeft: return "⤺"
+            case .uTurnRight: return "⤻"
+            case .roundabout: return "⤾"
+            case .arrival: return "★"
+            }
+        }
+    }
+
+    /// Formats exact Unicode scalar code points (e.g. "U+27A1 U+FE0F") without stripping variation selectors.
+    static func codePoints(of string: String) -> String {
+        string.unicodeScalars.map { String(format: "U+%04X", $0.value) }.joined(separator: " ")
+    }
+
+    /// Truncates a string to at most `maxUTF8Bytes` without ever splitting a Unicode grapheme cluster
+    /// or multi-byte UTF-8 sequence (preserving variation selectors and Vietnamese diacritics).
+    static func truncateUTF8PreservingGraphemes(_ text: String, maxUTF8Bytes: Int) -> String {
+        guard maxUTF8Bytes > 0, text.utf8.count > maxUTF8Bytes else { return text }
+        var result = ""
+        var usedBytes = 0
+        for ch in text {
+            let chBytes = String(ch).utf8.count
+            if usedBytes + chBytes > maxUTF8Bytes {
+                break
+            }
+            result.append(ch)
+            usedBytes += chBytes
+        }
+        return result
+    }
+}

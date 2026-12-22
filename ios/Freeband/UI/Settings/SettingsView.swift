@@ -35,6 +35,7 @@ struct SettingsView: View {
     @Query(sort: \Band.addedAt) private var bands: [Band]
     @Query private var hooks: [Webhook]
     @AppStorage(AppearanceSetting.storageKey) private var appearance = AppearanceSetting.system.rawValue
+    @AppStorage(NavigationArrowStyle.storageKey) private var arrowStyleRaw = NavigationArrowStyle.emoji.rawValue
     @State private var share: ShareItem?
     @State private var exportError: String?
 
@@ -46,6 +47,12 @@ struct SettingsView: View {
                 ListCard {
                     link(.bands, String(localized: "Bands"), value: FBFormat.number(bands.count), icon: "rectangle.portrait")
                     link(.profile, String(localized: "Profile"), value: profileSummary, icon: "person", last: true)
+                }
+
+                section("Điều hướng") {
+                    ListCard {
+                        link(.navigationAlerts, "Thông báo điều hướng", value: arrowStyleLabel, icon: "location.north.circle", last: true)
+                    }
                 }
 
                 section(String(localized: "Integrations")) {
@@ -126,6 +133,10 @@ struct SettingsView: View {
             SectionHeader(title: title)
             content()
         }
+    }
+
+    private var arrowStyleLabel: String {
+        (NavigationArrowStyle(rawValue: arrowStyleRaw) ?? .emoji).title
     }
 
     private var profileSummary: String? {

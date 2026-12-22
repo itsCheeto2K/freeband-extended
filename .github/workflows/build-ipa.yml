@@ -19,6 +19,7 @@ jobs:
       - name: Run Swift navigation tests
         run: |
           swiftc \
+            ios/Freeband/UI/Navigation/NavigationArrowStyle.swift \
             ios/Freeband/UI/Navigation/RouteMapMatcher.swift \
             ios/Freeband/UI/Navigation/NavigationDiagnosticsLogger.swift \
             ios/Freeband/UI/Navigation/WatchNavigationAlertEngine.swift \

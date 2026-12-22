@@ -72,6 +72,8 @@ struct SavedTrip: Codable, Identifiable, Equatable {
 /// smartwatch notifications on Redmi Watch 5 Active (via existing `AppModel.notify`).
 @MainActor
 final class NavigationCoordinator: ObservableObject {
+    static var isAnySessionActive = false
+
     @Published var mode: NavigationMode = .exploring
 
     // Endpoints
@@ -574,6 +576,7 @@ final class NavigationCoordinator: ObservableObject {
             let nearRouteEnd = remAlong <= 120 || route.distance <= 150
             if distToDest <= Self.arrivalThresholdMeters && nearRouteEnd {
                 mode = .arrived
+                Self.isAnySessionActive = false
                 remainingDistance = 0
                 remainingTime = 0
                 pendingWatchAlert = nil
@@ -780,6 +783,7 @@ final class NavigationCoordinator: ObservableObject {
         hasActiveDispatch = false
         watchNotificationStatus = nil
         alertEngine.reset()
+        Self.isAnySessionActive = false
         mode = .exploring
     }
 
@@ -817,6 +821,7 @@ final class NavigationCoordinator: ObservableObject {
         isRerouting = false
         lastAlertKey = nil
         pendingWatchAlert = nil
+        Self.isAnySessionActive = true
         mode = .activeNavigation
 
         let startMsg = WatchNotificationFormatter.formatEvent(

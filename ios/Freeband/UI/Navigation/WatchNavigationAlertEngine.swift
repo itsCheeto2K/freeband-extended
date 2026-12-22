@@ -66,15 +66,24 @@ struct WatchAlertCandidate: Equatable {
 }
 
 enum WatchNotificationFormatter {
+    static var currentArrowStyle: NavigationArrowStyle {
+        let raw = UserDefaults.standard.string(forKey: NavigationArrowStyle.storageKey)
+        return raw.flatMap(NavigationArrowStyle.init(rawValue:)) ?? .emoji
+    }
+
     static func formatTurn(
         key: String,
         distanceMeters: CLLocationDistance,
-        rawInstruction: String
+        rawInstruction: String,
+        style: NavigationArrowStyle = currentArrowStyle
     ) -> WatchAlertMessage {
         let distanceLine = formatWatchDistance(distanceMeters)
-        let parsed = parseInstruction(rawInstruction)
-        let actionLine = "\(parsed.emoji)\(parsed.action)".trimmingCharacters(in: .whitespaces)
-        let cleanStreet = parsed.street.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsed = parseInstruction(rawInstruction, style: style)
+        let actionLine = parsed.symbol.isEmpty ? parsed.action : "\(parsed.symbol) \(parsed.action)"
+        let cleanStreet = NavigationArrowRegistry.truncateUTF8PreservingGraphemes(
+            parsed.street.trimmingCharacters(in: .whitespacesAndNewlines),
+            maxUTF8Bytes: 72
+        )
 
         let body: String
         if !cleanStreet.isEmpty {
@@ -83,6 +92,22 @@ enum WatchNotificationFormatter {
             body = actionLine
         }
         return WatchAlertMessage(key: key, title: distanceLine, body: body)
+    }
+
+    static func formatPreviewOrTest(
+        distanceMeters: CLLocationDistance = 50,
+        maneuver: NavigationManeuverKind,
+        style: NavigationArrowStyle,
+        street: String? = nil,
+        symbolOverride: String? = nil
+    ) -> WatchAlertMessage {
+        let distanceLine = formatWatchDistance(distanceMeters)
+        let symbol = symbolOverride ?? NavigationArrowRegistry.symbol(for: maneuver, style: style)
+        let actionLine = symbol.isEmpty ? maneuver.vietnameseInstruction : "\(symbol) \(maneuver.vietnameseInstruction)"
+        let rawStreet = (street ?? maneuver.sampleStreet).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanStreet = NavigationArrowRegistry.truncateUTF8PreservingGraphemes(rawStreet, maxUTF8Bytes: 72)
+        let body = cleanStreet.isEmpty ? actionLine : "\(actionLine)\n\(cleanStreet)"
+        return WatchAlertMessage(key: "test-\(style.rawValue)-\(maneuver.rawValue)", title: distanceLine, body: body)
     }
 
     static func formatEvent(key: String, line1: String, line2: String, line3: String = "") -> WatchAlertMessage {
@@ -107,69 +132,79 @@ enum WatchNotificationFormatter {
         return "\(rounded)m"
     }
 
-    /// Parses MapKit English or Vietnamese instructions into arrow emoji + short action + optional street name.
-    static func parseInstruction(_ raw: String) -> (emoji: String, action: String, street: String) {
+    /// Parses MapKit English or Vietnamese instructions into arrow symbol + short action + optional street name.
+    static func parseInstruction(
+        _ raw: String,
+        style: NavigationArrowStyle = currentArrowStyle
+    ) -> (symbol: String, action: String, street: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return ("⬆️ ", "Đi thẳng", "") }
+        guard !trimmed.isEmpty else {
+            return (NavigationArrowRegistry.symbol(for: .straight, style: style), "Đi thẳng", "")
+        }
 
         let lower = trimmed.lowercased()
-        let emoji: String
+        let kind: NavigationManeuverKind?
         let action: String
-        if lower.contains("u-turn") || lower.contains("quay đầu") {
-            emoji = "↩️ "
+        if lower.contains("u-turn right") || lower.contains("quay đầu phải") {
+            kind = .uTurnRight
+            action = "Quay đầu phải"
+        } else if lower.contains("u-turn") || lower.contains("quay đầu") {
+            kind = .uTurnLeft
             action = "Quay đầu"
         } else if lower.contains("sharp left") || lower.contains("rẽ gắt trái") {
-            emoji = "⬅️ "
+            kind = .left
             action = "Rẽ gắt trái"
         } else if lower.contains("sharp right") || lower.contains("rẽ gắt phải") {
-            emoji = "➡️ "
+            kind = .right
             action = "Rẽ gắt phải"
         } else if lower.contains("slight left") || lower.contains("chếch trái") {
-            emoji = "↖️ "
+            kind = .slightLeft
             action = "Chếch trái"
         } else if lower.contains("slight right") || lower.contains("chếch phải") {
-            emoji = "↗️ "
+            kind = .slightRight
             action = "Chếch phải"
         } else if lower.contains("keep left") || lower.contains("giữ bên trái") {
-            emoji = "↖️ "
+            kind = .slightLeft
             action = "Giữ trái"
         } else if lower.contains("keep right") || lower.contains("giữ bên phải") {
-            emoji = "↗️ "
+            kind = .slightRight
             action = "Giữ phải"
         } else if lower.contains("turn left") || lower.contains("rẽ trái") {
-            emoji = "⬅️ "
+            kind = .left
             action = "Rẽ trái"
         } else if lower.contains("turn right") || lower.contains("rẽ phải") {
-            emoji = "➡️ "
+            kind = .right
             action = "Rẽ phải"
         } else if lower.contains("roundabout") || lower.contains("vòng xoay") || lower.contains("bùng binh") || lower.contains("vòng xuyến") {
-            emoji = "🔄 "
+            kind = .roundabout
             action = "Vào vòng xoay"
         } else if lower.contains("arrive") || lower.contains("destination") || lower.contains("đến nơi") || lower.contains("điểm đến") {
-            emoji = "🏁 "
+            kind = .arrival
             action = "Đến nơi"
         } else if lower.contains("merge") || lower.contains("nhập làn") {
-            emoji = "↗️ "
+            kind = .slightRight
             action = "Nhập làn"
         } else if lower.contains("continue") || lower.contains("proceed") || lower.contains("đi thẳng") || lower.contains("tiếp tục") {
-            emoji = "⬆️ "
+            kind = .straight
             action = "Đi thẳng"
         } else {
-            emoji = ""
+            // Ambiguous / unknown maneuver: neutral text fallback, never invent a direction
+            kind = nil
             action = trimmed
         }
 
+        let symbol = kind.map { NavigationArrowRegistry.symbol(for: $0, style: style) } ?? ""
         let separators = [" onto ", " vào ", " theo ", " on ", " toward ", " hướng về "]
         for sep in separators {
             if let range = lower.range(of: sep) {
                 let streetPart = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !streetPart.isEmpty {
-                    return (emoji, action, streetPart)
+                    return (symbol, action, streetPart)
                 }
             }
         }
 
-        return (emoji, action, "")
+        return (symbol, action, "")
     }
 }
 

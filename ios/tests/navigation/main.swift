@@ -132,6 +132,49 @@ MainActor.assumeIsolated {
     logger.record("STEP_ADVANCE", "step=1")
     logger.record("MATCH", "sample1", forceSample: true)
     check(logger.criticalEvents.count == 1 && logger.gpsSamples.count == 1, "Diagnostics must separate critical and GPS sample buffers")
+
+    // 6. Arrow style registry, Unicode code points, UTF-8 truncation, and test isolation
+    for style in NavigationArrowStyle.allCases {
+        for maneuver in NavigationManeuverKind.allCases {
+            let msg = WatchNotificationFormatter.formatPreviewOrTest(distanceMeters: 50, maneuver: maneuver, style: style)
+            check(msg.title == "50m", "Line 1 distance must be 50m for \(style)/\(maneuver)")
+            let lines = msg.body.components(separatedBy: "\n")
+            check(lines.count == 2, "Body must contain action line + street line for \(style)/\(maneuver)")
+            check(lines[0].contains(maneuver.vietnameseInstruction), "Vietnamese instruction must be preserved")
+            let sym = NavigationArrowRegistry.symbol(for: maneuver, style: style)
+            if style == .textOnly {
+                check(sym.isEmpty && lines[0] == maneuver.vietnameseInstruction, "TextOnly must omit arrow symbol")
+            } else {
+                check(!sym.isEmpty && lines[0].hasPrefix(sym + " "), "Arrow symbol must prefix action line")
+            }
+        }
+    }
+
+    check(NavigationArrowRegistry.codePoints(of: "\u{27A1}\u{FE0F}") == "U+27A1 U+FE0F", "Emoji right arrow must preserve VS16")
+    check(NavigationArrowRegistry.codePoints(of: "\u{27A1}") == "U+27A1", "Text right arrow must not gain VS16")
+    check(NavigationArrowRegistry.codePoints(of: "\u{2192}") == "U+2192", "Unicode right arrow code point must match")
+    check(NavigationArrowRegistry.codePoints(of: "\u{279C}") == "U+279C", "Decorative right arrow code point must match")
+
+    // Unknown maneuver fallback must not invent a direction
+    let unknownMsg = WatchNotificationFormatter.formatTurn(key: "unk", distanceMeters: 80, rawInstruction: "Follow route", style: .unicode)
+    check(unknownMsg.body == "Follow route", "Unknown maneuver must use neutral text fallback without invented arrow")
+
+    // UTF-8 grapheme-safe truncation must preserve valid UTF-8 and never split variation selectors or diacritics
+    let longStreet = "Đường Nguyễn Thị Minh Khai nối dài Phường Bến Nghé Quận 1 Thành phố Hồ Chí Minh"
+    let truncated = NavigationArrowRegistry.truncateUTF8PreservingGraphemes(longStreet, maxUTF8Bytes: 32)
+    check(truncated.utf8.count <= 32, "Truncated string must fit within maxUTF8Bytes")
+    check(String(data: Data(truncated.utf8), encoding: .utf8) == truncated, "Truncated UTF-8 must remain valid")
+
+    // Settings persistence round-trip
+    UserDefaults.standard.set(NavigationArrowStyle.unicode.rawValue, forKey: NavigationArrowStyle.storageKey)
+    check(WatchNotificationFormatter.currentArrowStyle == .unicode, "Arrow style must persist via UserDefaults")
+    UserDefaults.standard.removeObject(forKey: NavigationArrowStyle.storageKey)
+    check(WatchNotificationFormatter.currentArrowStyle == .emoji, "Default arrow style must remain .emoji")
+
+    // Test formatting must not mutate WatchNavigationAlertEngine production state
+    let prevStepState = engine.state(for: 0)
+    _ = WatchNotificationFormatter.formatPreviewOrTest(maneuver: .right, style: .decorative)
+    check(engine.state(for: 0) == prevStepState, "Preview/test formatting must not touch production alert state")
 }
 
 print("PASS: \(passedCount) production Swift navigation assertions passed.")
