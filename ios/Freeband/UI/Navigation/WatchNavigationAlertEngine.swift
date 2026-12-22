@@ -36,13 +36,33 @@ enum WatchAlertVerbosity: String, CaseIterable, Identifiable {
     }
 }
 
-/// Output formatted strictly for Redmi Watch 5 Active (`thietkethongbao.svg`):
-/// - No emoji, no Unicode arrows, no custom symbols (which render as boxes on watch).
-/// - Three crisp plain-text lines: Distance / Action / Street name.
+/// Lifecycle state for each maneuver's smartwatch notifications.
+enum ManeuverAlertLifecycle: String, Codable, Equatable {
+    case pending = "PENDING"
+    case earlyAlertSent = "EARLY_ALERT_SENT"
+    case nearAlertSent = "NEAR_ALERT_SENT"
+    case completed = "COMPLETED"
+}
+
+/// Output formatted for Redmi Watch 5 Active:
+/// Three crisp lines: Distance / Emoji + Action / Street name (if provided by MapKit).
 struct WatchAlertMessage: Equatable {
     let key: String
     let title: String // Line 1: e.g. "50m"
-    let body: String  // Line 2 & 3: e.g. "Rẽ phải\nHuỳnh Văn Bánh"
+    let body: String  // Line 2 & 3: e.g. "➡️ Rẽ phải\nHuỳnh Văn Bánh"
+}
+
+struct WatchAlertCandidate: Equatable {
+    let sessionID: UUID
+    let routeRevisionID: Int
+    let stepIndex: Int
+    let milestoneMeters: Int
+    let stage: ManeuverAlertLifecycle
+    let message: WatchAlertMessage
+
+    var identityKey: String {
+        "\(sessionID.uuidString)-rev\(routeRevisionID)-step\(stepIndex)-m\(milestoneMeters)-\(stage.rawValue)"
+    }
 }
 
 enum WatchNotificationFormatter {
@@ -53,22 +73,22 @@ enum WatchNotificationFormatter {
     ) -> WatchAlertMessage {
         let distanceLine = formatWatchDistance(distanceMeters)
         let parsed = parseInstruction(rawInstruction)
-        let cleanAction = sanitizeForWatch(parsed.action)
-        let cleanStreet = sanitizeForWatch(parsed.street)
+        let actionLine = "\(parsed.emoji)\(parsed.action)".trimmingCharacters(in: .whitespaces)
+        let cleanStreet = parsed.street.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let body: String
         if !cleanStreet.isEmpty {
-            body = "\(cleanAction)\n\(cleanStreet)"
+            body = "\(actionLine)\n\(cleanStreet)"
         } else {
-            body = cleanAction
+            body = actionLine
         }
         return WatchAlertMessage(key: key, title: distanceLine, body: body)
     }
 
     static func formatEvent(key: String, line1: String, line2: String, line3: String = "") -> WatchAlertMessage {
-        let title = sanitizeForWatch(line1)
-        let l2 = sanitizeForWatch(line2)
-        let l3 = sanitizeForWatch(line3)
+        let title = line1.trimmingCharacters(in: .whitespacesAndNewlines)
+        let l2 = line2.trimmingCharacters(in: .whitespacesAndNewlines)
+        let l3 = line3.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = l3.isEmpty ? l2 : "\(l2)\n\(l3)"
         return WatchAlertMessage(key: key, title: title, body: body)
     }
@@ -78,7 +98,6 @@ enum WatchNotificationFormatter {
         if clamped >= 1000 {
             return String(format: "%.1fkm", clamped / 1000.0)
         }
-        // Round nicely to nearest 5m below 100m or nearest 10m above
         let rounded: Int
         if clamped < 30 {
             rounded = max(5, Int((clamped / 5.0).rounded()) * 5)
@@ -88,83 +107,73 @@ enum WatchNotificationFormatter {
         return "\(rounded)m"
     }
 
-    /// Parses MapKit English or Vietnamese instructions into short watch-friendly action + street name.
-    static func parseInstruction(_ raw: String) -> (action: String, street: String) {
+    /// Parses MapKit English or Vietnamese instructions into arrow emoji + short action + optional street name.
+    static func parseInstruction(_ raw: String) -> (emoji: String, action: String, street: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return ("Đi thẳng", "") }
+        guard !trimmed.isEmpty else { return ("⬆️ ", "Đi thẳng", "") }
 
         let lower = trimmed.lowercased()
+        let emoji: String
         let action: String
         if lower.contains("u-turn") || lower.contains("quay đầu") {
+            emoji = "↩️ "
             action = "Quay đầu"
         } else if lower.contains("sharp left") || lower.contains("rẽ gắt trái") {
+            emoji = "⬅️ "
             action = "Rẽ gắt trái"
         } else if lower.contains("sharp right") || lower.contains("rẽ gắt phải") {
+            emoji = "➡️ "
             action = "Rẽ gắt phải"
         } else if lower.contains("slight left") || lower.contains("chếch trái") {
+            emoji = "↖️ "
             action = "Chếch trái"
         } else if lower.contains("slight right") || lower.contains("chếch phải") {
+            emoji = "↗️ "
             action = "Chếch phải"
         } else if lower.contains("keep left") || lower.contains("giữ bên trái") {
+            emoji = "↖️ "
             action = "Giữ trái"
         } else if lower.contains("keep right") || lower.contains("giữ bên phải") {
+            emoji = "↗️ "
             action = "Giữ phải"
         } else if lower.contains("turn left") || lower.contains("rẽ trái") {
+            emoji = "⬅️ "
             action = "Rẽ trái"
         } else if lower.contains("turn right") || lower.contains("rẽ phải") {
+            emoji = "➡️ "
             action = "Rẽ phải"
-        } else if lower.contains("roundabout") || lower.contains("vòng xoay") || lower.contains("bùng binh") {
+        } else if lower.contains("roundabout") || lower.contains("vòng xoay") || lower.contains("bùng binh") || lower.contains("vòng xuyến") {
+            emoji = "🔄 "
             action = "Vào vòng xoay"
         } else if lower.contains("arrive") || lower.contains("destination") || lower.contains("đến nơi") || lower.contains("điểm đến") {
+            emoji = "🏁 "
             action = "Đến nơi"
         } else if lower.contains("merge") || lower.contains("nhập làn") {
+            emoji = "↗️ "
             action = "Nhập làn"
         } else if lower.contains("continue") || lower.contains("proceed") || lower.contains("đi thẳng") || lower.contains("tiếp tục") {
+            emoji = "⬆️ "
             action = "Đi thẳng"
         } else {
+            emoji = ""
             action = trimmed
         }
 
-        // Extract street name after common separators ("onto", "on", "vào", "theo")
         let separators = [" onto ", " vào ", " theo ", " on ", " toward ", " hướng về "]
         for sep in separators {
             if let range = lower.range(of: sep) {
                 let streetPart = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !streetPart.isEmpty {
-                    return (action, streetPart)
+                    return (emoji, action, streetPart)
                 }
             }
         }
 
-        return (action, "")
-    }
-
-    /// Strips emoji, Unicode arrows, and unsupported pictographs that render as square boxes on Redmi Watch 5 Active.
-    static func sanitizeForWatch(_ text: String) -> String {
-        let filtered = text.unicodeScalars.filter { scalar in
-            // Reject emoji presentation, variation selectors, ZWJ, and arrow/symbol blocks
-            if scalar.properties.isEmojiPresentation || scalar.properties.isEmojiModifier {
-                return false
-            }
-            let v = scalar.value
-            if (0x2190...0x21FF).contains(v) { return false } // Arrows
-            if (0x2300...0x23FF).contains(v) { return false } // Misc technical
-            if (0x25A0...0x27BF).contains(v) { return false } // Shapes / Dingbats
-            if (0x2900...0x2BFF).contains(v) { return false } // Supplemental arrows/symbols
-            if (0xFE00...0xFE0F).contains(v) { return false } // Variation selectors
-            if v == 0x200D { return false }                   // Zero-width joiner
-            if (0x1F000...0x1FAFF).contains(v) { return false } // Emoji & pictographs
-            return true
-        }
-        return String(String.UnicodeScalarView(filtered))
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
+        return (emoji, action, "")
     }
 }
 
-/// Speed-compensated, deduplicated turn alert scheduler for Redmi Watch 5 Active.
-/// Reuses existing `NavigationCoordinator` GPS progress and `AppModel.notify`.
+/// Speed-compensated, state-machine-driven turn alert scheduler for Redmi Watch 5 Active.
 @MainActor
 final class WatchNavigationAlertEngine: ObservableObject {
     @AppStorage("freeband.watch.alertVerbosity") private var storedVerbosity: String = WatchAlertVerbosity.standard.rawValue
@@ -173,7 +182,10 @@ final class WatchNavigationAlertEngine: ObservableObject {
         willSet { objectWillChange.send() }
     }
 
-    private var firedMilestoneKeys: Set<String> = []
+    private(set) var sessionID = UUID()
+    private(set) var routeRevisionID: Int = 0
+    private var maneuverStates: [Int: ManeuverAlertLifecycle] = [:]
+    private var dispatchedMilestoneKeys: Set<String> = []
     private static let maxLeadCompensationMeters: CLLocationDistance = 150
 
     var verbosity: WatchAlertVerbosity {
@@ -185,49 +197,98 @@ final class WatchNavigationAlertEngine: ObservableObject {
         }
     }
 
-    func reset() {
-        firedMilestoneKeys.removeAll()
+    func startNewSession() {
+        sessionID = UUID()
+        routeRevisionID = 0
+        maneuverStates.removeAll()
+        dispatchedMilestoneKeys.removeAll()
     }
 
-    /// Evaluates whether a speed-compensated distance milestone should trigger a watch notification.
-    /// Guarantees each `(stepIndex, milestone)` fires at most once.
+    func resetForReroute() {
+        routeRevisionID += 1
+        maneuverStates.removeAll()
+        dispatchedMilestoneKeys.removeAll()
+    }
+
+    func reset() {
+        maneuverStates.removeAll()
+        dispatchedMilestoneKeys.removeAll()
+    }
+
+    func markManeuverCompleted(stepIndex: Int) {
+        maneuverStates[stepIndex] = .completed
+    }
+
+    func state(for stepIndex: Int) -> ManeuverAlertLifecycle {
+        maneuverStates[stepIndex] ?? .pending
+    }
+
+    /// Evaluates whether the current maneuver crossed a speed-compensated milestone threshold.
+    /// Returns a candidate WITHOUT marking it dispatched; call `confirmDispatched(_:)` once BLE send starts.
     func evaluateTurn(
         stepIndex: Int,
         rawInstruction: String,
         distanceMeters: CLLocationDistance,
         speedMetersPerSecond: CLLocationSpeed
-    ) -> WatchAlertMessage? {
+    ) -> (candidate: WatchAlertCandidate?, suppressedReason: AlertSuppressionReason?) {
+        let currentState = maneuverStates[stepIndex] ?? .pending
+        if currentState == .completed {
+            return (nil, .maneuverCompleted)
+        }
+
         let validSpeed = speedMetersPerSecond >= 0.5 ? min(speedMetersPerSecond, 35.0) : 0
         let leadMeters = min(validSpeed * max(estimatedLatencySeconds, 0), Self.maxLeadCompensationMeters)
 
-        // Check from closest milestone outward so if speed jumps across two thresholds we fire the most urgent one
+        // Check from closest milestone outward so threshold skips fire the most urgent stage
         let ordered = verbosity.milestonesMeters.sorted(by: <)
+        let nearThreshold = ordered.first ?? 50
+
         for milestone in ordered {
-            let key = "step-\(stepIndex)-m\(Int(milestone))"
-            if firedMilestoneKeys.contains(key) { continue }
+            let stage: ManeuverAlertLifecycle = milestone <= nearThreshold ? .nearAlertSent : .earlyAlertSent
+            let identity = "\(sessionID.uuidString)-rev\(routeRevisionID)-step\(stepIndex)-m\(Int(milestone))-\(stage.rawValue)"
+
+            if dispatchedMilestoneKeys.contains(identity) {
+                continue
+            }
 
             let effectiveTrigger = milestone + leadMeters
             if distanceMeters <= effectiveTrigger {
-                firedMilestoneKeys.insert(key)
-                // Mark any farther milestones for the same step as consumed to avoid delayed spam
-                for farther in ordered where farther > milestone {
-                    firedMilestoneKeys.insert("step-\(stepIndex)-m\(Int(farther))")
-                }
-
-                #if DEBUG
-                print(String(
-                    format: "[WATCH ALERT] step=%d milestone=%.0fm dist=%.1fm speed=%.1fm/s lead=%.1fm trigger=%.1fm",
-                    stepIndex, milestone, distanceMeters, validSpeed, leadMeters, effectiveTrigger
-                ))
-                #endif
-
-                return WatchNotificationFormatter.formatTurn(
-                    key: key,
+                let message = WatchNotificationFormatter.formatTurn(
+                    key: identity,
                     distanceMeters: distanceMeters,
                     rawInstruction: rawInstruction
                 )
+                let candidate = WatchAlertCandidate(
+                    sessionID: sessionID,
+                    routeRevisionID: routeRevisionID,
+                    stepIndex: stepIndex,
+                    milestoneMeters: Int(milestone),
+                    stage: stage,
+                    message: message
+                )
+                return (candidate, nil)
             }
         }
-        return nil
+
+        return (nil, nil)
+    }
+
+    /// Marks the candidate (and any farther milestones for the same step) as dispatched after BLE handoff.
+    func confirmDispatched(_ candidate: WatchAlertCandidate) {
+        guard candidate.sessionID == sessionID,
+              candidate.routeRevisionID == routeRevisionID else {
+            return
+        }
+        dispatchedMilestoneKeys.insert(candidate.identityKey)
+        let ordered = verbosity.milestonesMeters.sorted(by: <)
+        let nearThreshold = ordered.first ?? 50
+        for farther in ordered where Int(farther) > candidate.milestoneMeters {
+            let fartherStage: ManeuverAlertLifecycle = farther <= nearThreshold ? .nearAlertSent : .earlyAlertSent
+            let fartherKey = "\(sessionID.uuidString)-rev\(routeRevisionID)-step\(candidate.stepIndex)-m\(Int(farther))-\(fartherStage.rawValue)"
+            dispatchedMilestoneKeys.insert(fartherKey)
+        }
+        if maneuverStates[candidate.stepIndex] != .completed {
+            maneuverStates[candidate.stepIndex] = candidate.stage
+        }
     }
 }

@@ -105,12 +105,24 @@ final class NavigationCoordinator: ObservableObject {
     @Published private(set) var remainingTime: TimeInterval = 0
     @Published private(set) var isRerouting = false
     @Published private(set) var watchNotificationStatus: String?
+    @Published private(set) var displayedUserCoordinate: CLLocationCoordinate2D?
+    @Published private(set) var lastMatchConfidence: RouteMatchConfidence = .low
+    @Published private(set) var lastCrossTrackDistance: CLLocationDistance = 0
+    @Published private(set) var distanceAlongActiveRoute: CLLocationDistance = 0
 
     // Saved trips (separate from saved places)
     @Published private(set) var savedTrips: [SavedTrip] = []
 
-    /// Alert engine for Redmi Watch 5 Active.
+    /// Alert engine & opt-in diagnostic logger for Redmi Watch 5 Active.
     let alertEngine = WatchNavigationAlertEngine()
+    let diagnostics = NavigationDiagnosticsLogger()
+
+    private struct StepAnchor {
+        let step: MKRoute.Step
+        let startAlongRoute: CLLocationDistance
+        let endAlongRoute: CLLocationDistance
+        let triggerAlongRoute: CLLocationDistance
+    }
 
     private var routeTask: Task<Void, Never>?
     private var etaPrefetchTask: Task<Void, Never>?
@@ -119,10 +131,14 @@ final class NavigationCoordinator: ObservableObject {
     private var etaDirections: [MKDirections] = []
     private var lastAlertKey: String?
     private var offRouteCount = 0
+    private var activeGeometryIndex: RouteGeometryIndex?
+    private var stepAnchors: [StepAnchor] = []
+    private var lastMatchTimestamp: Date?
+    private var pendingWatchAlert: (candidate: WatchAlertCandidate?, key: String, title: String, body: String)?
 
     private static let savedTripsKey = "freeband.nav.savedTrips"
-    private static let offRouteThresholdMeters: CLLocationDistance = 55
-    private static let stepAdvanceMeters: CLLocationDistance = 28
+    private static let baseOffRouteThresholdMeters: CLLocationDistance = 50
+    private static let maneuverPassMeters: CLLocationDistance = 15
     private static let arrivalThresholdMeters: CLLocationDistance = 35
 
     var transportMode: PlaceTransportMode {
@@ -155,15 +171,14 @@ final class NavigationCoordinator: ObservableObject {
     }
 
     var currentStep: MKRoute.Step? {
-        guard let steps = activeRoute?.steps, steps.indices.contains(currentStepIndex) else { return nil }
-        return steps[currentStepIndex]
+        guard stepAnchors.indices.contains(currentStepIndex) else { return nil }
+        return stepAnchors[currentStepIndex].step
     }
 
     var nextStep: MKRoute.Step? {
-        guard let steps = activeRoute?.steps else { return nil }
         let idx = currentStepIndex + 1
-        guard steps.indices.contains(idx) else { return nil }
-        return steps[idx]
+        guard stepAnchors.indices.contains(idx) else { return nil }
+        return stepAnchors[idx].step
     }
 
     var isCurrentTripSaved: Bool {
@@ -498,9 +513,49 @@ final class NavigationCoordinator: ObservableObject {
 
     func updateProgress(with userLocation: CLLocation, band: Band?, model: AppModel) {
         guard mode == .activeNavigation, let route = activeRoute else { return }
-        guard userLocation.horizontalAccuracy >= 0, userLocation.horizontalAccuracy <= 100 else { return }
+        guard CLLocationCoordinate2DIsValid(userLocation.coordinate),
+              userLocation.horizontalAccuracy >= 0,
+              userLocation.horizontalAccuracy <= 120 else {
+            diagnostics.record("GPS_REJECT", AlertSuppressionReason.invalidLocation.rawValue)
+            return
+        }
 
-        // Check arrival at destination
+        // 1. Route-constrained map matching (preserves raw GPS in LocationManager; never overwrites raw)
+        let elapsed = lastMatchTimestamp.map { userLocation.timestamp.timeIntervalSince($0) }
+        let matchResult = activeGeometryIndex?.match(
+            location: userLocation,
+            previousDistanceAlongRoute: lastMatchTimestamp != nil ? distanceAlongActiveRoute : nil,
+            elapsedSeconds: elapsed
+        )
+        lastMatchTimestamp = userLocation.timestamp
+
+        if let matchResult {
+            lastMatchConfidence = matchResult.confidence
+            lastCrossTrackDistance = matchResult.crossTrackDistance
+            if matchResult.confidence == .high || matchResult.confidence == .medium {
+                displayedUserCoordinate = matchResult.matchedCoordinate
+                distanceAlongActiveRoute = max(distanceAlongActiveRoute, matchResult.distanceAlongRoute)
+            } else {
+                displayedUserCoordinate = userLocation.coordinate
+            }
+            diagnostics.record(
+                "MATCH",
+                String(
+                    format: "conf=%@ xtrack=%.1fm along=%.1fm/%.1fm acc=%.1fm spd=%.1f",
+                    matchResult.confidence.rawValue,
+                    matchResult.crossTrackDistance,
+                    distanceAlongActiveRoute,
+                    route.distance,
+                    userLocation.horizontalAccuracy,
+                    userLocation.speed
+                )
+            )
+        } else {
+            lastMatchConfidence = .low
+            displayedUserCoordinate = userLocation.coordinate
+        }
+
+        // 2. Check arrival at destination
         if let dest = destination {
             let destLoc = CLLocation(latitude: dest.coordinate.latitude, longitude: dest.coordinate.longitude)
             let distToDest = userLocation.distance(from: destLoc)
@@ -508,54 +563,74 @@ final class NavigationCoordinator: ObservableObject {
                 mode = .arrived
                 remainingDistance = 0
                 remainingTime = 0
+                pendingWatchAlert = nil
                 let msg = WatchNotificationFormatter.formatEvent(
                     key: "arrived-\(dest.id)",
-                    line1: "Đã đến nơi",
+                    line1: "🏁 Đã đến nơi",
                     line2: dest.name
                 )
-                sendWatchAlert(key: msg.key, title: msg.title, body: msg.body, band: band, model: model)
+                sendWatchAlert(candidate: nil, key: msg.key, title: msg.title, body: msg.body, band: band, model: model)
                 return
             }
             if distToDest <= 150 {
                 let msg = WatchNotificationFormatter.formatEvent(
                     key: "approaching-\(dest.id)",
                     line1: WatchNotificationFormatter.formatWatchDistance(distToDest),
-                    line2: "Sắp đến nơi",
+                    line2: "🏁 Sắp đến nơi",
                     line3: dest.name
                 )
-                sendWatchAlert(key: msg.key, title: msg.title, body: msg.body, band: band, model: model)
+                sendWatchAlert(candidate: nil, key: msg.key, title: msg.title, body: msg.body, band: band, model: model)
             }
         }
 
-        // Advance maneuvers along steps and fire speed-compensated Redmi Watch 5 Active alerts
-        let steps = route.steps.filter { !$0.instructions.isEmpty }
-        if !steps.isEmpty {
-            let clamped = min(currentStepIndex, steps.count - 1)
-            let step = steps[clamped]
-            let stepEnd = Self.coordinate(atEndOf: step.polyline)
-            let distToStepEnd = userLocation.distance(from: CLLocation(latitude: stepEnd.latitude, longitude: stepEnd.longitude))
-            distanceToNextTurn = distToStepEnd
-
-            if distToStepEnd < Self.stepAdvanceMeters && clamped + 1 < steps.count {
-                currentStepIndex = clamped + 1
+        // 3. Advance maneuvers along route distance (handles skipped boundaries & closely spaced turns)
+        if !stepAnchors.isEmpty {
+            let progress = distanceAlongActiveRoute
+            while currentStepIndex + 1 < stepAnchors.count {
+                let anchor = stepAnchors[currentStepIndex]
+                if progress >= anchor.triggerAlongRoute + Self.maneuverPassMeters {
+                    alertEngine.markManeuverCompleted(stepIndex: currentStepIndex)
+                    if pendingWatchAlert?.candidate?.stepIndex == currentStepIndex {
+                        pendingWatchAlert = nil
+                    }
+                    diagnostics.record("STEP_ADVANCE", "completed step=\(currentStepIndex) along=\(Int(progress))m")
+                    currentStepIndex += 1
+                } else {
+                    break
+                }
             }
 
-            let activeIdx = min(currentStepIndex, steps.count - 1)
-            let active = steps[activeIdx]
-            if let alert = alertEngine.evaluateTurn(
+            let activeIdx = min(currentStepIndex, stepAnchors.count - 1)
+            let activeAnchor = stepAnchors[activeIdx]
+            let distToManeuver = max(0, activeAnchor.triggerAlongRoute - progress)
+            distanceToNextTurn = distToManeuver
+
+            let eval = alertEngine.evaluateTurn(
                 stepIndex: activeIdx,
-                rawInstruction: active.instructions,
-                distanceMeters: distToStepEnd,
+                rawInstruction: activeAnchor.step.instructions,
+                distanceMeters: distToManeuver,
                 speedMetersPerSecond: userLocation.speed
-            ) {
-                sendWatchAlert(key: alert.key, title: alert.title, body: alert.body, band: band, model: model)
+            )
+            if let candidate = eval.candidate {
+                sendWatchAlert(
+                    candidate: candidate,
+                    key: candidate.identityKey,
+                    title: candidate.message.title,
+                    body: candidate.message.body,
+                    band: band,
+                    model: model
+                )
+            } else if let suppressed = eval.suppressedReason {
+                diagnostics.record("ALERT_SUPPRESSED", "step=\(activeIdx) reason=\(suppressed.rawValue)")
             }
         }
 
-        // Estimate remaining distance & time proportionally from route polyline distance
-        let closestDist = Self.minimumDistance(from: userLocation.coordinate, to: route.polyline)
-        if closestDist > Self.offRouteThresholdMeters {
+        // 4. Independent off-route detection using raw GPS cross-track distance + accuracy
+        let rawCrossTrack = matchResult?.crossTrackDistance ?? Self.minimumSegmentDistance(from: userLocation.coordinate, to: route.polyline)
+        let offRouteLimit = max(Self.baseOffRouteThresholdMeters, userLocation.horizontalAccuracy * 1.4)
+        if rawCrossTrack > offRouteLimit {
             offRouteCount += 1
+            diagnostics.record("OFF_ROUTE", "count=\(offRouteCount) xtrack=\(Int(rawCrossTrack))m limit=\(Int(offRouteLimit))m")
             if offRouteCount >= 3 && !isRerouting {
                 triggerReroute(from: userLocation, band: band, model: model)
             }
@@ -563,12 +638,28 @@ final class NavigationCoordinator: ObservableObject {
             offRouteCount = 0
         }
 
-        if let dest = destination {
-            let directRemaining = userLocation.distance(from: CLLocation(latitude: dest.coordinate.latitude, longitude: dest.coordinate.longitude))
-            remainingDistance = max(directRemaining, min(remainingDistance > 0 ? remainingDistance : route.distance, route.distance))
-            let ratio = route.distance > 0 ? min(remainingDistance / route.distance, 1.0) : 0
-            remainingTime = route.expectedTravelTime * ratio
+        // 5. Remaining distance & time from route progress
+        let totalLen = max(activeGeometryIndex?.totalLengthMeters ?? route.distance, 1)
+        let remAlong = max(0, totalLen - distanceAlongActiveRoute)
+        remainingDistance = remAlong
+        remainingTime = route.expectedTravelTime * min(remAlong / totalLen, 1.0)
+    }
+
+    func flushPendingWatchAlertIfReady(band: Band?, model: AppModel) {
+        guard mode == .activeNavigation || mode == .arrived,
+              let pending = pendingWatchAlert,
+              !model.link.phase.isBusy else {
+            return
         }
+        pendingWatchAlert = nil
+        sendWatchAlert(
+            candidate: pending.candidate,
+            key: pending.key,
+            title: pending.title,
+            body: pending.body,
+            band: band,
+            model: model
+        )
     }
 
     func exitRoutePreview(returnToDetail: Bool) {
@@ -600,6 +691,14 @@ final class NavigationCoordinator: ObservableObject {
         rerouteTask?.cancel()
         routeRequestGeneration += 1
         activeRoute = nil
+        activeGeometryIndex = nil
+        stepAnchors = []
+        displayedUserCoordinate = nil
+        lastMatchConfidence = .low
+        lastCrossTrackDistance = 0
+        distanceAlongActiveRoute = 0
+        lastMatchTimestamp = nil
+        pendingWatchAlert = nil
         routeOptions = []
         currentStepIndex = 0
         distanceToNextTurn = 0
@@ -642,33 +741,78 @@ final class NavigationCoordinator: ObservableObject {
     // MARK: - Private Helpers
 
     private func beginSession(with route: MKRoute, band: Band?, model: AppModel) {
-        activeRoute = route
-        currentStepIndex = 0
-        remainingDistance = route.distance
-        remainingTime = route.expectedTravelTime
-        distanceToNextTurn = route.steps.first(where: { !$0.instructions.isEmpty })?.distance ?? route.distance
+        alertEngine.startNewSession()
+        configureActiveRoute(route)
         isRerouting = false
-        offRouteCount = 0
         lastAlertKey = nil
-        alertEngine.reset()
+        pendingWatchAlert = nil
         mode = .activeNavigation
 
         let startMsg = WatchNotificationFormatter.formatEvent(
-            key: "start-\(route.distance)",
+            key: "start-\(alertEngine.sessionID.uuidString)",
             line1: Self.formatDuration(route.expectedTravelTime),
-            line2: "Bắt đầu đi",
+            line2: "🧭 Bắt đầu đi",
             line3: destination?.name ?? "Điểm đến"
         )
-        sendWatchAlert(key: startMsg.key, title: startMsg.title, body: startMsg.body, band: band, model: model)
+        sendWatchAlert(candidate: nil, key: startMsg.key, title: startMsg.title, body: startMsg.body, band: band, model: model)
+    }
+
+    private func configureActiveRoute(_ route: MKRoute) {
+        activeRoute = route
+        let index = RouteGeometryIndex(polyline: route.polyline)
+        activeGeometryIndex = index
+        distanceAlongActiveRoute = 0
+        lastMatchTimestamp = nil
+        lastCrossTrackDistance = 0
+        lastMatchConfidence = .low
+        displayedUserCoordinate = nil
+        offRouteCount = 0
+        remainingDistance = route.distance
+        remainingTime = route.expectedTravelTime
+
+        let steps = route.steps.filter { !$0.instructions.isEmpty }
+        var anchors: [StepAnchor] = []
+        anchors.reserveCapacity(steps.count)
+        var prevEnd: CLLocationDistance = 0
+
+        for (i, step) in steps.enumerated() {
+            let startCoord = step.polyline.pointCount > 0 ? step.polyline.points()[0].coordinate : CLLocationCoordinate2D()
+            let endCoord = Self.coordinate(atEndOf: step.polyline)
+            let startAlong = CLLocationCoordinate2DIsValid(startCoord)
+                ? (index.match(location: CLLocation(latitude: startCoord.latitude, longitude: startCoord.longitude), previousDistanceAlongRoute: prevEnd, elapsedSeconds: nil)?.distanceAlongRoute ?? prevEnd)
+                : prevEnd
+            let endAlong = CLLocationCoordinate2DIsValid(endCoord)
+                ? (index.match(location: CLLocation(latitude: endCoord.latitude, longitude: endCoord.longitude), previousDistanceAlongRoute: startAlong, elapsedSeconds: nil)?.distanceAlongRoute ?? (startAlong + step.distance))
+                : (startAlong + step.distance)
+            let triggerAlong = (i == 0) ? endAlong : startAlong
+            anchors.append(StepAnchor(step: step, startAlongRoute: startAlong, endAlongRoute: max(endAlong, startAlong), triggerAlongRoute: triggerAlong))
+            prevEnd = max(endAlong, startAlong)
+        }
+        stepAnchors = anchors
+
+        if anchors.count > 1, Self.isDepartureStep(anchors[0].step.instructions) {
+            currentStepIndex = 1
+            distanceToNextTurn = anchors[1].triggerAlongRoute
+        } else {
+            currentStepIndex = 0
+            distanceToNextTurn = anchors.first?.triggerAlongRoute ?? route.distance
+        }
+    }
+
+    private static func isDepartureStep(_ instruction: String) -> Bool {
+        let lower = instruction.lowercased()
+        return lower.contains("proceed") || lower.contains("head ") || lower.contains("về hướng") || lower.contains("xuất phát")
     }
 
     private func triggerReroute(from userLocation: CLLocation, band: Band?, model: AppModel) {
         guard let dest = destination else { return }
         isRerouting = true
+        pendingWatchAlert = nil
         sendWatchAlert(
+            candidate: nil,
             key: "offroute-\(Int(Date().timeIntervalSince1970 / 30))",
             title: "Đi sai đường",
-            body: "Đang tính lại tuyến đường...",
+            body: "🔄 Đang tính lại tuyến đường...",
             band: band,
             model: model
         )
@@ -682,19 +826,16 @@ final class NavigationCoordinator: ObservableObject {
                 guard !Task.isCancelled else { return }
                 self.isRerouting = false
                 if let newRoute = response.routes.first {
-                    self.activeRoute = newRoute
-                    self.currentStepIndex = 0
-                    self.remainingDistance = newRoute.distance
-                    self.remainingTime = newRoute.expectedTravelTime
-                    self.offRouteCount = 0
-                    self.alertEngine.reset()
+                    self.alertEngine.resetForReroute()
+                    self.pendingWatchAlert = nil
+                    self.configureActiveRoute(newRoute)
                     let rerouteMsg = WatchNotificationFormatter.formatEvent(
-                        key: "rerouted-\(Int(Date().timeIntervalSince1970 / 20))",
+                        key: "rerouted-\(self.alertEngine.routeRevisionID)",
                         line1: Self.formatDuration(newRoute.expectedTravelTime),
-                        line2: "Lộ trình mới",
+                        line2: "🔄 Lộ trình mới",
                         line3: Self.formatDistance(newRoute.distance)
                     )
-                    self.sendWatchAlert(key: rerouteMsg.key, title: rerouteMsg.title, body: rerouteMsg.body, band: band, model: model)
+                    self.sendWatchAlert(candidate: nil, key: rerouteMsg.key, title: rerouteMsg.title, body: rerouteMsg.body, band: band, model: model)
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -729,21 +870,43 @@ final class NavigationCoordinator: ObservableObject {
         return request
     }
 
-    private func sendWatchAlert(key: String, title: String, body: String, band: Band?, model: AppModel) {
-        guard mode == .activeNavigation || mode == .arrived else { return }
-        guard key != lastAlertKey else { return }
-        lastAlertKey = key
+    private func sendWatchAlert(
+        candidate: WatchAlertCandidate?,
+        key: String,
+        title: String,
+        body: String,
+        band: Band?,
+        model: AppModel
+    ) {
+        guard mode == .activeNavigation || mode == .arrived else {
+            diagnostics.record("ALERT_SUPPRESSED", AlertSuppressionReason.previewMode.rawValue)
+            return
+        }
+        guard key != lastAlertKey else {
+            diagnostics.record("ALERT_SUPPRESSED", AlertSuppressionReason.duplicateAlert.rawValue)
+            return
+        }
 
         guard let band else {
             watchNotificationStatus = "Chưa kết nối đồng hồ"
+            diagnostics.record("ALERT_SUPPRESSED", AlertSuppressionReason.bluetoothDisconnected.rawValue)
             return
         }
         guard !model.link.phase.isBusy else {
-            watchNotificationStatus = "Đồng hồ đang bận"
+            // Queue latest urgent alert instead of permanently dropping it or marking it dispatched
+            pendingWatchAlert = (candidate: candidate, key: key, title: title, body: body)
+            watchNotificationStatus = "Đang chờ đồng hồ rảnh..."
+            diagnostics.record("ALERT_QUEUED", "\(AlertSuppressionReason.bleBusy.rawValue) key=\(key)")
             return
+        }
+
+        lastAlertKey = key
+        if let candidate {
+            alertEngine.confirmDispatched(candidate)
         }
         model.notify(band, title: title, body: body)
         watchNotificationStatus = "Đã gửi đến \(band.shortName)"
+        diagnostics.record("ALERT_DISPATCHED", "key=\(key) title=\(title)")
     }
 
     private func loadSavedTrips() {

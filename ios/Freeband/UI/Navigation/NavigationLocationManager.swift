@@ -173,6 +173,7 @@ final class NavigationHeadingManager {
 final class NavigationLocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published private(set) var authorizationStatus: CLAuthorizationStatus
     @Published private(set) var accuracyAuthorization: CLAccuracyAuthorization
+    @Published private(set) var rawLocation: CLLocation?
     @Published private(set) var lastLocation: CLLocation?
     @Published private(set) var locationState: UserLocationState = .acquiring
 
@@ -180,6 +181,7 @@ final class NavigationLocationManager: NSObject, ObservableObject, CLLocationMan
     let headingManager = NavigationHeadingManager()
 
     var isActiveNavigation = false
+    private var consecutiveJumpRejections = 0
 
     private let manager = CLLocationManager()
     private var isActive = false
@@ -203,9 +205,29 @@ final class NavigationLocationManager: NSObject, ObservableObject, CLLocationMan
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyBest
         manager.distanceFilter = kCLDistanceFilterNone
+        manager.activityType = .other
+        manager.pausesLocationUpdatesAutomatically = true
         manager.headingFilter = 1
         manager.headingOrientation = .portrait
         updateStateFromAuthorization()
+    }
+
+    func setActiveNavigation(_ active: Bool, transportMode: PlaceTransportMode) {
+        isActiveNavigation = active
+        if active {
+            manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
+            manager.distanceFilter = kCLDistanceFilterNone
+            manager.activityType = transportMode == .walking ? .fitness : .automotiveNavigation
+            manager.pausesLocationUpdatesAutomatically = false
+            manager.allowsBackgroundLocationUpdates = true
+        } else {
+            manager.desiredAccuracy = kCLLocationAccuracyBest
+            manager.distanceFilter = kCLDistanceFilterNone
+            manager.activityType = .other
+            manager.pausesLocationUpdatesAutomatically = true
+            manager.allowsBackgroundLocationUpdates = false
+            consecutiveJumpRejections = 0
+        }
     }
 
     func start() {
@@ -266,13 +288,29 @@ final class NavigationLocationManager: NSObject, ObservableObject, CLLocationMan
         guard let latest = locations.last else { return }
         Task { @MainActor in
             guard latest.horizontalAccuracy >= 0 else { return }
+            self.rawLocation = latest
+
+            let age = Date().timeIntervalSince(latest.timestamp)
+            let maxAge: TimeInterval = self.isActiveNavigation ? 15 : 60
+            guard age <= maxAge else { return }
+
+            if self.isActiveNavigation &&
+                !LocationJumpValidator.isPlausible(candidate: latest, previous: self.lastLocation) &&
+                self.consecutiveJumpRejections < 2 {
+                self.consecutiveJumpRejections += 1
+                #if DEBUG
+                print("[GPS] rejected implausible jump acc=\(String(format: "%.1f", latest.horizontalAccuracy))m")
+                #endif
+                return
+            }
+
+            self.consecutiveJumpRejections = 0
             self.lastLocation = latest
             self.recomputeLocationState()
             if self.isActiveNavigation {
                 self.headingManager.updateGPSCourse(latest, isActiveNavigation: true)
             }
             #if DEBUG
-            let age = Date().timeIntervalSince(latest.timestamp)
             print(String(
                 format: "[GPS] lat=%.6f lon=%.6f acc=%.1fm speed=%.1fm/s age=%.1fs state=%@",
                 latest.coordinate.latitude,

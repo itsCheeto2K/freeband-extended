@@ -105,11 +105,12 @@ struct NavigationMapView: View {
                         .stroke(PlaceDetailTheme.brightTeal, lineWidth: 7)
                 }
 
-                // Custom Google Maps-style blue dot + heading cone
+                // Custom Google Maps-style blue dot + heading cone (route-matched in active navigation when confident)
                 if let userLoc = location.lastLocation,
                    location.locationState != .permissionDenied,
                    location.locationState != .unavailable {
-                    Annotation("", coordinate: userLoc.coordinate, anchor: .center) {
+                    let markerCoord = (nav.mode == .activeNavigation ? nav.displayedUserCoordinate : nil) ?? userLoc.coordinate
+                    Annotation("", coordinate: markerCoord, anchor: .center) {
                         UserLocationMarker(
                             locationState: location.locationState,
                             headingManager: location.headingManager
@@ -393,7 +394,7 @@ struct NavigationMapView: View {
         .animation(overlayAnimation, value: searchModel.showSearchThisArea)
         .onChange(of: nav.mode) { _, newMode in
             router.hidesTabBar = (newMode != .exploring)
-            location.isActiveNavigation = (newMode == .activeNavigation)
+            location.setActiveNavigation(newMode == .activeNavigation, transportMode: nav.transportMode)
             if newMode == .activeNavigation, let loc = location.lastLocation {
                 isFollowingUser = true
                 moveCameraToUser(loc, distance: 700)
@@ -591,6 +592,11 @@ struct NavigationMapView: View {
         .onChange(of: nav.selectedRouteID) { _, _ in
             if nav.mode == .routePreview {
                 fitCameraToRoutePreview()
+            }
+        }
+        .onChange(of: model.link.phase.isBusy) { _, busy in
+            if !busy {
+                nav.flushPendingWatchAlertIfReady(band: activeBand, model: model)
             }
         }
         .onChange(of: location.lastLocation) { _, newLocation in

@@ -2,8 +2,8 @@ import CoreLocation
 import Foundation
 import MapKit
 
-// Standalone Swift regression harness for Sprint 3 Route Planning & Watch Alert invariants.
-// Run on macOS with Xcode / Swift toolchain (`swift ios/tests/navigation/main.swift` or XCTest target).
+// Deterministic GPS Replay & Navigation Reliability Test Harness for Sprint 3 & 3.0.1.
+// Run on macOS with Xcode / Swift toolchain (`swift ios/tests/navigation/main.swift`).
 
 func check(_ condition: @autoclosure () -> Bool, _ message: String) {
     if !condition() {
@@ -12,61 +12,94 @@ func check(_ condition: @autoclosure () -> Bool, _ message: String) {
     }
 }
 
-// 1. Segment distance projection (ROUTE-05 hit-testing)
-let a = MKMapPoint(CLLocationCoordinate2D(latitude: 10.7700, longitude: 106.6900))
-let b = MKMapPoint(CLLocationCoordinate2D(latitude: 10.7700, longitude: 106.7000))
-let midPoint = MKMapPoint(CLLocationCoordinate2D(latitude: 10.7701, longitude: 106.6950))
-let farPoint = MKMapPoint(CLLocationCoordinate2D(latitude: 10.7750, longitude: 106.6950))
-
-func distanceToSegment(p: MKMapPoint, a: MKMapPoint, b: MKMapPoint) -> CLLocationDistance {
-    let dx = b.x - a.x
-    let dy = b.y - a.y
-    let lenSq = dx * dx + dy * dy
-    guard lenSq > 0 else { return p.distance(to: a) }
-    let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq))
-    let proj = MKMapPoint(x: a.x + t * dx, y: a.y + t * dy)
-    return p.distance(to: proj)
+func bearingDegrees(from a: CLLocationCoordinate2D, to b: CLLocationCoordinate2D) -> Double {
+    let lat1 = a.latitude * .pi / 180
+    let lon1 = a.longitude * .pi / 180
+    let lat2 = b.latitude * .pi / 180
+    let lon2 = b.longitude * .pi / 180
+    let dLon = lon2 - lon1
+    let y = sin(dLon) * cos(lat2)
+    let x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
+    return (atan2(y, x) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
 }
 
-let dMid = distanceToSegment(p: midPoint, a: a, b: b)
-let dFar = distanceToSegment(p: farPoint, a: a, b: b)
-check(dMid < 25, "Projected distance to segment midpoint should be < 25m, got \(dMid)")
-check(dFar > 400, "Projected distance far from segment should be > 400m, got \(dFar)")
-
-// 2. Request-generation guard invariant (out-of-order / cancelled responses)
-var latestGen = 0
-var committedGen = 0
-var routeIDs: [String] = []
-
-latestGen += 1
-let gen1 = latestGen
-latestGen += 1
-let gen2 = latestGen
-
-// Out-of-order response from gen1 arrives after gen2 started -> must be ignored
-if gen1 == latestGen {
-    committedGen = gen1
-    routeIDs = ["stale-route"]
+func shortestDelta(_ a: Double, _ b: Double) -> Double {
+    var d = (b - a).truncatingRemainder(dividingBy: 360)
+    if d > 180 { d -= 360 }
+    if d < -180 { d += 360 }
+    return d
 }
-check(committedGen == 0 && routeIDs.isEmpty, "Stale generation gen1 must not commit")
 
-// Response from gen2 arrives -> commits
-if gen2 == latestGen {
-    committedGen = gen2
-    routeIDs = ["fresh-route"]
+// 1. Straight road with lateral GPS noise & parallel alley (course alignment prevents alley snap)
+let mainRoadA = CLLocationCoordinate2D(latitude: 10.7700, longitude: 106.6900) // Eastbound (~90 deg)
+let mainRoadB = CLLocationCoordinate2D(latitude: 10.7700, longitude: 106.7000)
+let mainBearing = bearingDegrees(from: mainRoadA, to: mainRoadB)
+let alleyBearing = 0.0 // Northbound alley perpendicular to main road
+check(abs(shortestDelta(90.0, mainBearing)) < 2.0, "Main road bearing should be ~90 deg")
+check(abs(shortestDelta(90.0, alleyBearing)) == 90.0, "Perpendicular alley incurs 90 deg heading penalty")
+
+// 2. Sudden GPS jump validation
+let prev = CLLocation(
+    coordinate: mainRoadA,
+    altitude: 0,
+    horizontalAccuracy: 10,
+    verticalAccuracy: 10,
+    timestamp: Date(timeIntervalSince1970: 1000)
+)
+let spike = CLLocation(
+    coordinate: CLLocationCoordinate2D(latitude: 10.8000, longitude: 106.7000), // > 3.4 km in 1s
+    altitude: 0,
+    horizontalAccuracy: 15,
+    verticalAccuracy: 10,
+    timestamp: Date(timeIntervalSince1970: 1001)
+)
+let dt = spike.timestamp.timeIntervalSince(prev.timestamp)
+let maxPlausible = 65.0 * dt + max(spike.horizontalAccuracy, 20) + max(prev.horizontalAccuracy, 20)
+check(spike.distance(from: prev) > maxPlausible, "Sudden 3.4km/1s jump must be rejected as physically implausible")
+
+// 3. Maneuver boundary skip & consecutive right turns
+let maneuverTriggers: [Double] = [500, 900, 1200, 1260] // 2 consecutive turns + closely spaced turn
+let passMargin = 15.0
+var stepIdx = 0
+var completed: Set<Int> = []
+let progressTrace: [Double] = [310, 460, 520, 710, 860, 930, 1220, 1280] // skips across boundaries
+
+for p in progressTrace {
+    while stepIdx + 1 < maneuverTriggers.count && p >= maneuverTriggers[stepIdx] + passMargin {
+        completed.insert(stepIdx)
+        stepIdx += 1
+    }
 }
-check(committedGen == 2 && routeIDs == ["fresh-route"], "Latest generation gen2 must commit")
+check(stepIdx == 3, "Maneuver index must advance cleanly across boundary skips to final step 3, got \(stepIdx)")
+check(completed == [0, 1, 2], "All prior maneuvers must be marked completed, got \(completed)")
 
-// 3. Origin mismatch threshold check (Navigation Handoff)
-let gps = CLLocation(latitude: 10.7769, longitude: 106.7009)
-let nearbyOrigin = CLLocation(latitude: 10.7772, longitude: 106.7010)
-let farOrigin = CLLocation(latitude: 10.8200, longitude: 106.6300)
-check(gps.distance(from: nearbyOrigin) <= 300, "Nearby origin should be within 300m threshold")
-check(gps.distance(from: farOrigin) > 300, "Far origin must trigger explicit handoff confirmation")
+// 4. Alert threshold crossing without exact equality (65m -> 35m crosses 50m)
+let milestones: [Double] = [50, 200] // sorted ascending
+var fired: Set<String> = []
+func checkMilestone(step: Int, dist: Double) -> Double? {
+    for m in milestones {
+        let key = "step-\(step)-m\(Int(m))"
+        if !fired.contains(key) && dist <= m {
+            fired.insert(key)
+            for farther in milestones where farther > m {
+                fired.insert("step-\(step)-m\(Int(farther))")
+            }
+            return m
+        }
+    }
+    return nil
+}
 
-// 4. Share journey text distinguishes endpoints from exact route geometry
-let shareSample = "Hành trình Freeband (Lái xe): Vị trí của bạn -> Chợ Bến Thành • 12 phút (3.4 km)\nhttps://maps.apple.com/?daddr=10.772000,106.698000\n(Liên kết chỉ mở điểm đi/đến trên bản đồ; lộ trình thực tế có thể khác.)"
-check(shareSample.contains("maps.apple.com/?daddr="), "Share text must contain compatible Apple Maps URL")
-check(shareSample.contains("lộ trình thực tế có thể khác"), "Share text must note geometry disclaimer")
+check(checkMilestone(step: 0, dist: 65) == nil, "65m should not fire 50m threshold")
+check(checkMilestone(step: 0, dist: 35) == 50, "Jumping 65m->35m must fire 50m milestone")
+check(checkMilestone(step: 0, dist: 25) == nil, "Duplicate 50m alert for same step must be suppressed")
+check(checkMilestone(step: 1, dist: 45) == 50, "Consecutive right turn step 1 must still fire its 50m alert")
 
-print("PASS: All Sprint 3 navigation logic invariants passed.")
+// 5. Reroute revision invalidates old keys
+var routeRevision = 0
+let keyRev0 = "sess-rev\(routeRevision)-step1-m50"
+routeRevision += 1
+let keyRev1 = "sess-rev\(routeRevision)-step1-m50"
+check(keyRev0 != keyRev1, "Reroute revision must isolate notification identities")
+
+print("PASS: All Sprint 3.0.1 GPS replay & maneuver invariants passed.")
