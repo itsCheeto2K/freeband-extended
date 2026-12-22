@@ -626,62 +626,33 @@ struct NavigationMapView: View {
                 consumePendingExternalImports()
             }
         }
-        .alert(
-            "Thay đổi điểm đến?",
-            isPresented: Binding(
-                get: { pendingImportConfirmation != nil },
-                set: { if !$0 { pendingImportConfirmation = nil } }
-            )
-        ) {
-            Button("Hủy", role: .cancel) {
-                pendingImportConfirmation = nil
-            }
-            Button("Chuyển đến") {
-                if let pending = pendingImportConfirmation {
-                    pendingImportConfirmation = nil
+        .modifier(
+            NavigationAlertsModifier(
+                pendingImportConfirmation: $pendingImportConfirmation,
+                showsOriginMismatchAlert: $showsOriginMismatchAlert,
+                importNoticeMessage: $importNoticeMessage,
+                originName: nav.customOrigin?.name ?? "điểm tùy chỉnh",
+                onConfirmExternalImport: { pending in
                     nav.stopNavigation()
                     applyExternalImport(pending)
+                },
+                onStartFromCurrentGPS: {
+                    if let dest = nav.destination {
+                        isFollowingUser = true
+                        nav.startDirectNavigation(
+                            destination: dest,
+                            userLocation: location.lastLocation,
+                            band: activeBand,
+                            model: model
+                        )
+                    }
+                },
+                onKeepPreviewRoute: {
+                    isFollowingUser = false
+                    nav.startNavigationFromPreview(band: activeBand, model: model)
                 }
-            }
-        } message: {
-            Text("Bạn đang trong phiên điều hướng. Bạn có muốn dừng chuyến hiện tại để mở địa điểm vừa nhập từ Google Maps?")
-        }
-        .alert(
-            "Điểm xuất phát khác vị trí hiện tại",
-            isPresented: $showsOriginMismatchAlert
-        ) {
-            Button("Dẫn từ vị trí hiện tại") {
-                if let dest = nav.destination {
-                    isFollowingUser = true
-                    nav.startDirectNavigation(
-                        destination: dest,
-                        userLocation: location.lastLocation,
-                        band: activeBand,
-                        model: model
-                    )
-                }
-            }
-            Button("Giữ tuyến đã chọn") {
-                isFollowingUser = false
-                nav.startNavigationFromPreview(band: activeBand, model: model)
-            }
-            Button("Hủy", role: .cancel) { }
-        } message: {
-            Text("Tuyến đường đang xem bắt đầu từ \(nav.customOrigin?.name ?? "điểm tùy chỉnh"), không phải vị trí GPS hiện tại của bạn.")
-        }
-        .alert(
-            "Thông báo nhập liên kết",
-            isPresented: Binding(
-                get: { importNoticeMessage != nil },
-                set: { if !$0 { importNoticeMessage = nil } }
             )
-        ) {
-            Button("OK", role: .cancel) {
-                importNoticeMessage = nil
-            }
-        } message: {
-            Text(importNoticeMessage ?? "")
-        }
+        )
         .onDisappear {
             location.stop()
             router.hidesTabBar = false
@@ -1098,5 +1069,68 @@ private struct SelectedPlacePin: View {
         }
         .frame(width: 40, height: 42)
         .accessibilityHidden(true)
+    }
+}
+
+private struct NavigationAlertsModifier: ViewModifier {
+    @Binding var pendingImportConfirmation: ExternalLocationImport?
+    @Binding var showsOriginMismatchAlert: Bool
+    @Binding var importNoticeMessage: String?
+    let originName: String
+    let onConfirmExternalImport: (ExternalLocationImport) -> Void
+    let onStartFromCurrentGPS: () -> Void
+    let onKeepPreviewRoute: () -> Void
+
+    private var pendingImportPresented: Binding<Bool> {
+        Binding(
+            get: { pendingImportConfirmation != nil },
+            set: { isPresented in
+                if !isPresented { pendingImportConfirmation = nil }
+            }
+        )
+    }
+
+    private var importNoticePresented: Binding<Bool> {
+        Binding(
+            get: { importNoticeMessage != nil },
+            set: { isPresented in
+                if !isPresented { importNoticeMessage = nil }
+            }
+        )
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .alert("Thay đổi điểm đến?", isPresented: pendingImportPresented) {
+                Button("Hủy", role: .cancel) {
+                    pendingImportConfirmation = nil
+                }
+                Button("Chuyển đến") {
+                    if let pending = pendingImportConfirmation {
+                        pendingImportConfirmation = nil
+                        onConfirmExternalImport(pending)
+                    }
+                }
+            } message: {
+                Text("Bạn đang trong phiên điều hướng. Bạn có muốn dừng chuyến hiện tại để mở địa điểm vừa nhập từ Google Maps?")
+            }
+            .alert("Điểm xuất phát khác vị trí hiện tại", isPresented: $showsOriginMismatchAlert) {
+                Button("Dẫn từ vị trí hiện tại") {
+                    onStartFromCurrentGPS()
+                }
+                Button("Giữ tuyến đã chọn") {
+                    onKeepPreviewRoute()
+                }
+                Button("Hủy", role: .cancel) { }
+            } message: {
+                Text("Tuyến đường đang xem bắt đầu từ \(originName), không phải vị trí GPS hiện tại của bạn.")
+            }
+            .alert("Thông báo nhập liên kết", isPresented: importNoticePresented) {
+                Button("OK", role: .cancel) {
+                    importNoticeMessage = nil
+                }
+            } message: {
+                Text(importNoticeMessage ?? "")
+            }
     }
 }
