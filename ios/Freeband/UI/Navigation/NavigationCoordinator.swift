@@ -20,6 +20,12 @@ struct ETALabelPlacement: Identifiable {
     var id: String { option.id }
 }
 
+enum RouteTimeOption: Equatable {
+    case now
+    case departAt(Date)
+    case arriveBy(Date)
+}
+
 /// Stable wrapper around `MKRoute` so SwiftUI `ForEach` never relies on fragile array offsets.
 struct RouteOption: Identifiable {
     let id: String
@@ -86,6 +92,10 @@ final class NavigationCoordinator: ObservableObject {
     @Published private(set) var isLoadingRoutes = false
     @Published var routeError: String?
     @Published private(set) var modeETAs: [PlaceTransportMode: String] = [:]
+    @Published private(set) var unavailableModes: Set<PlaceTransportMode> = []
+    @Published var timeOption: RouteTimeOption = .now
+    @Published private(set) var routeRequestGeneration: Int = 0
+    @Published private(set) var committedRouteGeneration: Int = 0
 
     // Active navigation progress
     @Published private(set) var activeRoute: MKRoute?
@@ -99,12 +109,14 @@ final class NavigationCoordinator: ObservableObject {
     // Saved trips (separate from saved places)
     @Published private(set) var savedTrips: [SavedTrip] = []
 
-    /// Speed-compensated, emoji-free watch alert engine for Redmi Watch 5 Active.
+    /// Alert engine for Redmi Watch 5 Active.
     let alertEngine = WatchNavigationAlertEngine()
 
     private var routeTask: Task<Void, Never>?
     private var etaPrefetchTask: Task<Void, Never>?
     private var rerouteTask: Task<Void, Never>?
+    private var activeDirections: MKDirections?
+    private var etaDirections: [MKDirections] = []
     private var lastAlertKey: String?
     private var offRouteCount = 0
 
@@ -198,6 +210,7 @@ final class NavigationCoordinator: ObservableObject {
     func updateOrigin(_ origin: MapPlaceResult?, userLocation: CLLocation?) {
         customOrigin = origin
         modeETAs = [:]
+        unavailableModes = []
         calculateRoutes(userLocation: userLocation)
         prefetchModeETAs(userLocation: userLocation)
     }
@@ -205,6 +218,7 @@ final class NavigationCoordinator: ObservableObject {
     func updateDestination(_ newDestination: MapPlaceResult, userLocation: CLLocation?) {
         destination = newDestination
         modeETAs = [:]
+        unavailableModes = []
         calculateRoutes(userLocation: userLocation)
         prefetchModeETAs(userLocation: userLocation)
     }
@@ -212,12 +226,15 @@ final class NavigationCoordinator: ObservableObject {
     func swapEndpoints(userLocation: CLLocation?) {
         guard let currentDest = destination else { return }
         modeETAs = [:]
+        unavailableModes = []
         if let origin = customOrigin {
             customOrigin = currentDest
             destination = origin
             calculateRoutes(userLocation: userLocation)
             prefetchModeETAs(userLocation: userLocation)
-        } else if let gps = userLocation {
+        } else if let gps = userLocation,
+                  CLLocationCoordinate2DIsValid(gps.coordinate),
+                  gps.horizontalAccuracy >= 0 {
             customOrigin = currentDest
             destination = MapPlaceResult(
                 stored: StoredPlace(
@@ -230,6 +247,8 @@ final class NavigationCoordinator: ObservableObject {
             )
             calculateRoutes(userLocation: userLocation)
             prefetchModeETAs(userLocation: userLocation)
+        } else {
+            routeError = "Cần vị trí GPS hợp lệ để đảo chiều điểm xuất phát."
         }
     }
 
@@ -242,12 +261,22 @@ final class NavigationCoordinator: ObservableObject {
 
     func toggleAvoidTolls(userLocation: CLLocation?) {
         avoidTolls.toggle()
+        modeETAs[.automobile] = nil
         calculateRoutes(userLocation: userLocation)
     }
 
     func toggleAvoidHighways(userLocation: CLLocation?) {
         avoidHighways.toggle()
+        modeETAs[.automobile] = nil
         calculateRoutes(userLocation: userLocation)
+    }
+
+    func setTimeOption(_ option: RouteTimeOption, userLocation: CLLocation?) {
+        timeOption = option
+        modeETAs = [:]
+        unavailableModes = []
+        calculateRoutes(userLocation: userLocation)
+        prefetchModeETAs(userLocation: userLocation)
     }
 
     func selectRoute(id: String) {
@@ -255,16 +284,16 @@ final class NavigationCoordinator: ObservableObject {
         selectedRouteID = id
     }
 
-    /// Selects the closest route polyline to a tapped map coordinate when within a span-aware tolerance.
+    /// Selects the closest route polyline to a tapped map coordinate using projected segment distance.
     func selectNearestRoute(to coordinate: CLLocationCoordinate2D, visibleSpan: MKCoordinateSpan?) {
-        guard routeOptions.count > 1 else { return }
+        guard routeOptions.count > 1, CLLocationCoordinate2DIsValid(coordinate) else { return }
         let spanMeters = max((visibleSpan?.latitudeDelta ?? 0.03) * 111_320, 400)
         let maxTapDistance = min(max(spanMeters * 0.045, 35), 450)
 
         var bestOption: RouteOption?
         var bestDistance = CLLocationDistance.greatestFiniteMagnitude
         for option in routeOptions {
-            let d = Self.minimumDistance(from: coordinate, to: option.route.polyline)
+            let d = Self.minimumSegmentDistance(from: coordinate, to: option.route.polyline)
             if d < bestDistance {
                 bestDistance = d
                 bestOption = option
@@ -278,40 +307,95 @@ final class NavigationCoordinator: ObservableObject {
     /// Pre-fetches lightweight ETAs for non-active transport modes so mode chips show live estimates.
     private func prefetchModeETAs(userLocation: CLLocation?) {
         etaPrefetchTask?.cancel()
+        etaDirections.forEach { $0.cancel() }
+        etaDirections = []
+
         guard let dest = destination,
-              let originCoord = customOrigin?.coordinate ?? userLocation?.coordinate else {
+              CLLocationCoordinate2DIsValid(dest.coordinate),
+              let originCoord = resolvedOriginCoordinate(userLocation: userLocation) else {
             return
         }
+        let gen = routeRequestGeneration
         let activeMode = transportMode
         let otherModes = PlaceTransportMode.allCases.filter { $0 != activeMode }
+
+        var directionsByMode: [(PlaceTransportMode, MKDirections)] = []
+        for mode in otherModes {
+            let req = makeRequest(origin: originCoord, destination: dest.coordinate, mode: mode, alternates: false)
+            directionsByMode.append((mode, MKDirections(request: req)))
+        }
+        etaDirections = directionsByMode.map(\.1)
+
         etaPrefetchTask = Task { [weak self] in
             guard let self else { return }
-            await withTaskGroup(of: (PlaceTransportMode, String?).self) { group in
-                for mode in otherModes {
-                    let req = self.makeRequest(origin: originCoord, destination: dest.coordinate, mode: mode, alternates: false)
+            // Debounce rapid endpoint edits before issuing parallel ETA requests
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled, gen == self.routeRequestGeneration else { return }
+
+            await withTaskGroup(of: (PlaceTransportMode, String?, Bool).self) { group in
+                for (mode, directions) in directionsByMode {
                     group.addTask {
                         do {
-                            let eta = try await MKDirections(request: req).calculateETA()
-                            return (mode, Self.formatDuration(eta.expectedTravelTime))
+                            let eta = try await directions.calculateETA()
+                            return (mode, Self.formatDuration(eta.expectedTravelTime), false)
                         } catch {
-                            return (mode, nil)
+                            return (mode, nil, true)
                         }
                     }
                 }
-                for await (mode, formatted) in group {
-                    guard !Task.isCancelled else { return }
+                for await (mode, formatted, failed) in group {
+                    guard !Task.isCancelled, gen == self.routeRequestGeneration else { return }
                     if let formatted {
                         self.modeETAs[mode] = formatted
+                        self.unavailableModes.remove(mode)
+                    } else if failed {
+                        self.unavailableModes.insert(mode)
                     }
                 }
             }
         }
     }
 
+    private func resolvedOriginCoordinate(userLocation: CLLocation?) -> CLLocationCoordinate2D? {
+        if let origin = customOrigin {
+            return CLLocationCoordinate2DIsValid(origin.coordinate) ? origin.coordinate : nil
+        }
+        guard let gps = userLocation,
+              CLLocationCoordinate2DIsValid(gps.coordinate),
+              gps.horizontalAccuracy >= 0,
+              gps.horizontalAccuracy <= 1500,
+              abs(gps.timestamp.timeIntervalSinceNow) <= 300 else {
+            return nil
+        }
+        return gps.coordinate
+    }
+
+    func isOriginFarFromUser(_ userLocation: CLLocation?, thresholdMeters: CLLocationDistance = 300) -> Bool {
+        guard let origin = customOrigin else { return false }
+        guard let gps = userLocation,
+              CLLocationCoordinate2DIsValid(gps.coordinate),
+              gps.horizontalAccuracy >= 0 else {
+            return true
+        }
+        let originLoc = CLLocation(latitude: origin.coordinate.latitude, longitude: origin.coordinate.longitude)
+        return gps.distance(from: originLoc) > thresholdMeters
+    }
+
     func calculateRoutes(userLocation: CLLocation?) {
         routeTask?.cancel()
-        guard let dest = destination else { return }
-        guard let originCoord = customOrigin?.coordinate ?? userLocation?.coordinate else {
+        activeDirections?.cancel()
+        activeDirections = nil
+        routeRequestGeneration += 1
+        let gen = routeRequestGeneration
+
+        guard let dest = destination, CLLocationCoordinate2DIsValid(dest.coordinate) else {
+            routeOptions = []
+            selectedRouteID = nil
+            routeError = "Tọa độ điểm đến không hợp lệ."
+            isLoadingRoutes = false
+            return
+        }
+        guard let originCoord = resolvedOriginCoordinate(userLocation: userLocation) else {
             routeOptions = []
             selectedRouteID = nil
             routeError = "Cần vị trí GPS hợp lệ để tính tuyến đường."
@@ -321,6 +405,8 @@ final class NavigationCoordinator: ObservableObject {
 
         let currentMode = transportMode
         let request = makeRequest(origin: originCoord, destination: dest.coordinate, mode: currentMode, alternates: true)
+        let directions = MKDirections(request: request)
+        activeDirections = directions
 
         isLoadingRoutes = true
         routeError = nil
@@ -328,8 +414,8 @@ final class NavigationCoordinator: ObservableObject {
         routeTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let response = try await MKDirections(request: request).calculate()
-                guard !Task.isCancelled else { return }
+                let response = try await directions.calculate()
+                guard !Task.isCancelled, gen == self.routeRequestGeneration else { return }
                 self.isLoadingRoutes = false
                 let sorted = response.routes.sorted { $0.expectedTravelTime < $1.expectedTravelTime }
                 let deduped = Self.deduplicateRoutes(sorted.map(RouteOption.init))
@@ -337,15 +423,22 @@ final class NavigationCoordinator: ObservableObject {
                 self.selectedRouteID = deduped.first?.id
                 if let fastest = deduped.first?.route {
                     self.modeETAs[currentMode] = Self.formatDuration(fastest.expectedTravelTime)
+                    self.unavailableModes.remove(currentMode)
+                    self.committedRouteGeneration = gen
                 } else {
-                    self.routeError = "Không tìm thấy tuyến đường khả dụng."
+                    self.routeError = currentMode == .transit
+                        ? "Phương tiện công cộng chưa khả dụng cho tuyến đường này."
+                        : "Không tìm thấy tuyến đường khả dụng."
                 }
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, gen == self.routeRequestGeneration else { return }
                 self.isLoadingRoutes = false
                 self.routeOptions = []
                 self.selectedRouteID = nil
-                self.routeError = "Không thể tính tuyến đường cho phương tiện này."
+                self.unavailableModes.insert(currentMode)
+                self.routeError = currentMode == .transit
+                    ? "Phương tiện công cộng chưa khả dụng cho khu vực này."
+                    : "Không thể tính tuyến đường cho phương tiện này."
             }
         }
     }
@@ -480,20 +573,32 @@ final class NavigationCoordinator: ObservableObject {
 
     func exitRoutePreview(returnToDetail: Bool) {
         routeTask?.cancel()
+        activeDirections?.cancel()
+        activeDirections = nil
         etaPrefetchTask?.cancel()
+        etaDirections.forEach { $0.cancel() }
+        etaDirections = []
+        routeRequestGeneration += 1
         isLoadingRoutes = false
         routeOptions = []
         selectedRouteID = nil
         routeError = nil
         customOrigin = nil
         modeETAs = [:]
+        unavailableModes = []
+        timeOption = .now
         mode = returnToDetail ? .placeDetail : .exploring
     }
 
     func stopNavigation() {
         routeTask?.cancel()
+        activeDirections?.cancel()
+        activeDirections = nil
         etaPrefetchTask?.cancel()
+        etaDirections.forEach { $0.cancel() }
+        etaDirections = []
         rerouteTask?.cancel()
+        routeRequestGeneration += 1
         activeRoute = nil
         routeOptions = []
         currentStepIndex = 0
@@ -613,6 +718,14 @@ final class NavigationCoordinator: ObservableObject {
             request.tollPreference = avoidTolls ? .avoid : .any
             request.highwayPreference = avoidHighways ? .avoid : .any
         }
+        switch timeOption {
+        case .now:
+            break
+        case .departAt(let date):
+            request.departureDate = date
+        case .arriveBy(let date):
+            request.arrivalDate = date
+        }
         return request
     }
 
@@ -657,9 +770,16 @@ final class NavigationCoordinator: ObservableObject {
         }
         var text = "Hành trình Freeband (\(transportMode.title)): \(originName) -> \(destName) • \(routeSummary)"
         if let dest = destination {
-            let lat = String(format: "%.6f", dest.coordinate.latitude)
-            let lon = String(format: "%.6f", dest.coordinate.longitude)
-            text += "\nhttps://maps.apple.com/?daddr=\(lat),\(lon)"
+            let dLat = String(format: "%.6f", dest.coordinate.latitude)
+            let dLon = String(format: "%.6f", dest.coordinate.longitude)
+            if let origin = customOrigin {
+                let sLat = String(format: "%.6f", origin.coordinate.latitude)
+                let sLon = String(format: "%.6f", origin.coordinate.longitude)
+                text += "\nhttps://maps.apple.com/?saddr=\(sLat),\(sLon)&daddr=\(dLat),\(dLon)"
+            } else {
+                text += "\nhttps://maps.apple.com/?daddr=\(dLat),\(dLon)"
+            }
+            text += "\n(Liên kết chỉ mở điểm đi/đến trên bản đồ; lộ trình thực tế có thể khác.)"
         }
         return text
     }
@@ -782,5 +902,38 @@ final class NavigationCoordinator: ObservableObject {
             i += step
         }
         return best
+    }
+
+    /// Computes exact minimum distance from a coordinate to projected polyline segments in `MKMapPoint` space.
+    private static func minimumSegmentDistance(from coord: CLLocationCoordinate2D, to polyline: MKPolyline) -> CLLocationDistance {
+        let count = polyline.pointCount
+        guard count > 0 else { return .greatestFiniteMagnitude }
+        let p = MKMapPoint(coord)
+        let pts = polyline.points()
+        if count == 1 { return p.distance(to: pts[0]) }
+
+        let step = max(1, count / 220)
+        var best = CLLocationDistance.greatestFiniteMagnitude
+        var i = 0
+        while i + step < count {
+            let d = distance(from: p, toSegmentStart: pts[i], end: pts[i + step])
+            if d < best { best = d }
+            i += step
+        }
+        if i < count - 1 {
+            let d = distance(from: p, toSegmentStart: pts[i], end: pts[count - 1])
+            if d < best { best = d }
+        }
+        return best
+    }
+
+    nonisolated static func distance(from p: MKMapPoint, toSegmentStart a: MKMapPoint, end b: MKMapPoint) -> CLLocationDistance {
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let lenSq = dx * dx + dy * dy
+        guard lenSq > 0 else { return p.distance(to: a) }
+        let t = max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq))
+        let proj = MKMapPoint(x: a.x + t * dx, y: a.y + t * dy)
+        return p.distance(to: proj)
     }
 }

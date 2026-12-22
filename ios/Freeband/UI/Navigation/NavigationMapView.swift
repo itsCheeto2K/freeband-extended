@@ -30,6 +30,8 @@ struct NavigationMapView: View {
     @State private var isSearchCoverPresented = false
     @State private var searchFromVoice = false
     @State private var routeSearchTarget: RouteSearchTarget?
+    @State private var showsOriginMismatchAlert = false
+    @State private var endpointPanelHeight: CGFloat = 86
     @State private var isLayersPresented = false
     @State private var isSavedPlacesPresented = false
     @State private var currentCamera: MapCamera?
@@ -364,6 +366,13 @@ struct NavigationMapView: View {
                         }
                     )
                     .padding(.top, 8)
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear
+                                .onAppear { endpointPanelHeight = geo.size.height }
+                                .onChange(of: geo.size.height) { _, h in endpointPanelHeight = h }
+                        }
+                    )
                     Spacer()
                 }
                 .transition(.opacity)
@@ -471,10 +480,14 @@ struct NavigationMapView: View {
                 coordinator: nav,
                 userLocation: location.lastLocation,
                 onStart: {
-                    isFollowingUser = true
-                    nav.startNavigationFromPreview(band: activeBand, model: model)
-                    if let loc = location.lastLocation {
-                        moveCameraToUser(loc, distance: 700)
+                    if nav.isOriginFarFromUser(location.lastLocation) {
+                        showsOriginMismatchAlert = true
+                    } else {
+                        isFollowingUser = true
+                        nav.startNavigationFromPreview(band: activeBand, model: model)
+                        if let loc = location.lastLocation {
+                            moveCameraToUser(loc, distance: 700)
+                        }
                     }
                 },
                 onClose: {
@@ -527,7 +540,12 @@ struct NavigationMapView: View {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
                         handleExternalImport(imported)
                     }
-                }
+                },
+                onSelectCurrentLocation: routeSearchTarget == .origin ? {
+                    nav.updateOrigin(nil, userLocation: location.lastLocation)
+                    routeSearchTarget = nil
+                    isSearchCoverPresented = false
+                } : nil
             )
         }
         .sheet(isPresented: $isLayersPresented) {
@@ -565,7 +583,7 @@ struct NavigationMapView: View {
             )
         }
         .lookAroundViewer(isPresented: $isLookAroundPresented, initialScene: lookAroundScene)
-        .onChange(of: nav.routeOptions.map(\.id)) { _, _ in
+        .onChange(of: nav.committedRouteGeneration) { _, _ in
             if nav.mode == .routePreview {
                 fitCameraToRoutePreview()
             }
@@ -620,6 +638,29 @@ struct NavigationMapView: View {
             }
         } message: {
             Text("Bạn đang trong phiên điều hướng. Bạn có muốn dừng chuyến hiện tại để mở địa điểm vừa nhập từ Google Maps?")
+        }
+        .alert(
+            "Điểm xuất phát khác vị trí hiện tại",
+            isPresented: $showsOriginMismatchAlert
+        ) {
+            Button("Dẫn từ vị trí hiện tại") {
+                if let dest = nav.destination {
+                    isFollowingUser = true
+                    nav.startDirectNavigation(
+                        destination: dest,
+                        userLocation: location.lastLocation,
+                        band: activeBand,
+                        model: model
+                    )
+                }
+            }
+            Button("Giữ tuyến đã chọn") {
+                isFollowingUser = false
+                nav.startNavigationFromPreview(band: activeBand, model: model)
+            }
+            Button("Hủy", role: .cancel) { }
+        } message: {
+            Text("Tuyến đường đang xem bắt đầu từ \(nav.customOrigin?.name ?? "điểm tùy chỉnh"), không phải vị trí GPS hiện tại của bạn.")
         }
         .alert(
             "Thông báo nhập liên kết",
@@ -819,17 +860,19 @@ struct NavigationMapView: View {
         guard let route = nav.selectedRoute else { return }
         suppressNextPanExit = true
 
-        // Effective visible map band on iPhone 11 between RouteEndpointPanel (~16% top)
-        // and RoutePreviewSheet (~37% bottom), leaving ~47% clear vertical space.
-        let rect = route.polyline.boundingMapRect
-        let topObstructionFraction = 0.19
-        let bottomObstructionFraction = 0.40
-        let visibleHeightFraction = max(1.0 - topObstructionFraction - bottomObstructionFraction, 0.30)
+        // Compute visible map band from measured viewport, safe area, endpoint panel, and sheet detent.
+        let screenHeight = max(mapViewportSize.height, 600)
+        let topObstructionPts = max(mapSafeAreaInsets.top, 48) + max(endpointPanelHeight, 76) + 12
+        let bottomObstructionPts = screenHeight * 0.37 + 16
+        let topObstructionFraction = min(max(topObstructionPts / screenHeight, 0.14), 0.30)
+        let bottomObstructionFraction = min(max(bottomObstructionPts / screenHeight, 0.32), 0.48)
+        let visibleHeightFraction = max(1.0 - topObstructionFraction - bottomObstructionFraction, 0.28)
 
-        let horizontalPadRatio = 0.24
+        let rect = route.polyline.boundingMapRect
+        let horizontalPadRatio = 0.20
         let paddedWidth = max(rect.size.width * (1.0 + horizontalPadRatio * 2), 1400)
 
-        let verticalBreathRatio = 0.22
+        let verticalBreathRatio = 0.18
         let desiredRouteHeight = max(rect.size.height * (1.0 + verticalBreathRatio), 900)
         let totalHeight = desiredRouteHeight / visibleHeightFraction
 

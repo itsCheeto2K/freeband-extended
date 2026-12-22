@@ -108,12 +108,14 @@ struct RouteEndpointPanel: View {
 struct TransportModeSelector: View {
     let selectedMode: PlaceTransportMode
     let modeETAs: [PlaceTransportMode: String]
+    var unavailableModes: Set<PlaceTransportMode> = []
     let onSelect: (PlaceTransportMode) -> Void
 
     var body: some View {
         HStack(spacing: 0) {
             ForEach(PlaceTransportMode.allCases) { mode in
                 let active = selectedMode == mode
+                let unavailable = unavailableModes.contains(mode) && modeETAs[mode] == nil
                 Button {
                     onSelect(mode)
                 } label: {
@@ -125,13 +127,17 @@ struct TransportModeSelector: View {
                                 Text(eta)
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .lineLimit(1)
+                            } else if unavailable {
+                                Text("–")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .lineLimit(1)
                             } else {
                                 Text(mode.title)
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .lineLimit(1)
                             }
                         }
-                        .foregroundStyle(active ? PlaceDetailTheme.brightTeal : MapSearchTheme.secondaryText)
+                        .foregroundStyle(active ? PlaceDetailTheme.brightTeal : (unavailable ? MapSearchTheme.secondaryText.opacity(0.6) : MapSearchTheme.secondaryText))
 
                         Rectangle()
                             .fill(active ? PlaceDetailTheme.brightTeal : Color.clear)
@@ -428,6 +434,95 @@ struct RouteStepsList: View {
         if lower.contains("quay đầu") || lower.contains("u-turn") { return "arrow.uturn.left" }
         if lower.contains("vòng xuyến") || lower.contains("roundabout") { return "arrow.triangle.2.circlepath" }
         if lower.contains("đích") || lower.contains("destination") || lower.contains("arrive") { return "mappin.circle.fill" }
-        return "arrow.up"
+        if lower.contains("thẳng") || lower.contains("tiếp tục") || lower.contains("straight") || lower.contains("continue") {
+            return "arrow.up"
+        }
+        return "signpost.right"
+    }
+}
+
+/// Departure / arrival time selector backed by `MKDirections.Request.departureDate` and `arrivalDate`.
+struct RouteTimeOptionBar: View {
+    let timeOption: RouteTimeOption
+    let onSelect: (RouteTimeOption) -> Void
+
+    private var activeKind: Int {
+        switch timeOption {
+        case .now: return 0
+        case .departAt: return 1
+        case .arriveBy: return 2
+        }
+    }
+
+    private var selectedDateBinding: Binding<Date> {
+        Binding(
+            get: {
+                switch timeOption {
+                case .now: return Date().addingTimeInterval(900)
+                case .departAt(let d), .arriveBy(let d): return d
+                }
+            },
+            set: { newDate in
+                switch timeOption {
+                case .now, .departAt: onSelect(.departAt(newDate))
+                case .arriveBy: onSelect(.arriveBy(newDate))
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Thời gian đi")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(MapSearchTheme.secondaryText)
+
+            HStack(spacing: 8) {
+                timeChip("Bây giờ", isOn: activeKind == 0) {
+                    onSelect(.now)
+                }
+                timeChip("Khởi hành lúc", isOn: activeKind == 1) {
+                    let base = Date().addingTimeInterval(900)
+                    onSelect(.departAt(base))
+                }
+                timeChip("Đến lúc", isOn: activeKind == 2) {
+                    let base = Date().addingTimeInterval(1800)
+                    onSelect(.arriveBy(base))
+                }
+            }
+
+            if activeKind != 0 {
+                DatePicker(
+                    "",
+                    selection: selectedDateBinding,
+                    in: Date()...,
+                    displayedComponents: [.date, .hourAndMinute]
+                )
+                .labelsHidden()
+                .datePickerStyle(.compact)
+                .tint(PlaceDetailTheme.brightTeal)
+                .colorScheme(.dark)
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(PlaceDetailTheme.cardBackground)
+        )
+    }
+
+    private func timeChip(_ title: String, isOn: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isOn ? PlaceDetailTheme.brightTealText : MapSearchTheme.chipText)
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(isOn ? PlaceDetailTheme.brightTeal : PlaceDetailTheme.iconButtonBackground)
+                )
+        }
+        .buttonStyle(.plain)
     }
 }

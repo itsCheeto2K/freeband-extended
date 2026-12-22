@@ -64,7 +64,8 @@ struct RoutePreviewSheet: View {
             // Transport mode selector
             TransportModeSelector(
                 selectedMode: coordinator.transportMode,
-                modeETAs: coordinator.modeETAs
+                modeETAs: coordinator.modeETAs,
+                unavailableModes: coordinator.unavailableModes
             ) { mode in
                 coordinator.setTransportMode(mode, userLocation: userLocation)
             }
@@ -119,6 +120,10 @@ struct RoutePreviewSheet: View {
                     VStack(alignment: .leading, spacing: 14) {
                         if showsWatchAlertOptions {
                             WatchAlertSettingsCard(engine: coordinator.alertEngine)
+                        }
+
+                        RouteTimeOptionBar(timeOption: coordinator.timeOption) { newOption in
+                            coordinator.setTimeOption(newOption, userLocation: userLocation)
                         }
 
                         if coordinator.routeOptions.count > 1 && !coordinator.isLoadingRoutes {

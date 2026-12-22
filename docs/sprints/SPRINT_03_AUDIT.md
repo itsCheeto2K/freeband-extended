@@ -13,10 +13,10 @@
 
 | Status | Count | Features |
 |---|---:|---|
-| **IMPLEMENTED** | 2 | `ROUTE-04` (Avoid Tolls / Avoid Highways), `ROUTE-07` (Swap Origin / Destination) |
+| **IMPLEMENTED** | 2 | `ROUTE-04` (Avoid Tolls / Avoid Highways), `ROUTE-07` (Swap Origin / Destination — core swap implemented; ETA cache & camera refit addressed in Stage B) |
 | **PARTIAL** | 6 | `ROUTE-01` (Origin Selection), `ROUTE-02` (Destination Editing), `ROUTE-03` (Transport Mode Switching), `ROUTE-05` (Multi-Route & Selection), `ROUTE-11` (Map Fit & Camera Sync), `ROUTE-12` (Save / Share Route) |
-| **MISSING** | 1 | `ROUTE-06` (Route Summary, Steps & ETA Comparison) |
-| **UNSUPPORTED** | 3 | `ROUTE-08` (Departure / Arrival Time — partial UI/API gap), `ROUTE-09` (Multi-Stop Waypoints), `ROUTE-10` (Reorder Stops) |
+| **MISSING / PROVIDER-LIMITED** | 2 | `ROUTE-06` (Route Summary, Steps & ETA Comparison), `ROUTE-08` (Departure / Arrival Time — `MKDirections.Request` exposes `departureDate`/`arrivalDate`; regional/mode support varies; no historical traffic graph) |
+| **DEFERRED** | 2 | `ROUTE-09` (Multi-Stop Waypoints — custom multi-leg implementation required, deferred to Sprint 3.1), `ROUTE-10` (Reorder Stops — depends on `ROUTE-09`, deferred to Sprint 3.1) |
 | **UNKNOWN** | 0 | — |
 
 > **Verification Status:** Static source inspection only (Windows host; Xcode/macOS/Simulator not available locally). Runtime behavior on iOS 17+ / iPhone 11 must be verified via GitHub Actions build + physical device test after Stage B.
@@ -117,7 +117,7 @@
 - **Regression Risk:** Low.
 
 ### ROUTE-08 — Departure / Arrival Time Selection
-- **Status:** `UNSUPPORTED` (UI missing; MapKit support limited)
+- **Status:** `MISSING / PROVIDER-LIMITED`
 - **Existing Implementation:**
   - `NavigationCoordinator.swift:529-541` — `makeRequest(...)` does not set `request.departureDate` or `request.arrivalDate`.
   - No UI exists in `RoutePreviewSheet` or `RouteEndpointPanel` for scheduling departure/arrival time.
@@ -126,14 +126,14 @@
   - Missing optional Departure/Arrival time picker (`Bây giờ` / `Khởi hành lúc` / `Đến lúc`), though historical traffic bar charts remain unsupported by Apple MapKit.
 
 ### ROUTE-09 — Multi-Stop Waypoints
-- **Status:** `UNSUPPORTED` (by single `MKDirections.Request`)
+- **Status:** `DEFERRED / CUSTOM IMPLEMENTATION REQUIRED` (Sprint 3.1)
 - **Existing Implementation:**
   - `NavigationCoordinator` only models 1 origin (`customOrigin`) and 1 `destination` (`NavigationCoordinator.swift:66-67`).
   - No `waypoints: [MapPlaceResult]` array or multi-leg `MKRoute` stitching exists.
 - **MapKit Capability Note:** `MKDirections.Request` only accepts one `source` and one `destination`. Supporting waypoints requires executing N−1 sequential/parallel `MKDirections` requests, stitching polylines, summing distance/ETA, concatenating steps, and tracking active leg index during `updateProgress`.
 
 ### ROUTE-10 — Reorder Stops
-- **Status:** `UNSUPPORTED`
+- **Status:** `DEFERRED / DEPENDS ON ROUTE-09` (Sprint 3.1)
 - **Existing Implementation:** None (depends on `ROUTE-09`).
 
 ### ROUTE-11 — Map Fit & Route Camera Sync

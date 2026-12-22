@@ -11,6 +11,7 @@ struct SearchOverlay: View {
     var onSelectResult: (MapPlaceResult?) -> Void
     var onSelectCategory: ((MapQuickCategory) -> Void)? = nil
     var onImportGoogleMaps: ((ExternalLocationImport) -> Void)? = nil
+    var onSelectCurrentLocation: (() -> Void)? = nil
 
     @FocusState private var isFocused: Bool
     @StateObject private var voice = VoiceSearchController()
@@ -84,6 +85,35 @@ struct SearchOverlay: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
+                    if let onSelectCurrentLocation,
+                       searchModel.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button(action: onSelectCurrentLocation) {
+                            HStack(spacing: 12) {
+                                Image(systemName: "location.fill")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(Color(hex: 0x4285F4))
+                                    .frame(width: 28, height: 28)
+                                    .background(Circle().fill(Color(hex: 0x4285F4).opacity(0.16)))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Vị trí của bạn")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(MapSearchTheme.chipText)
+                                    Text("Sử dụng vị trí GPS hiện tại")
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(MapSearchTheme.secondaryText)
+                                }
+                                Spacer()
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Divider()
+                            .overlay(MapSearchTheme.divider)
+                    }
+
                     if !searchModel.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         autocompleteSection
                     } else {
