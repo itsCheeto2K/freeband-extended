@@ -35,7 +35,7 @@ struct SettingsView: View {
     @Query(sort: \Band.addedAt) private var bands: [Band]
     @Query private var hooks: [Webhook]
     @AppStorage(AppearanceSetting.storageKey) private var appearance = AppearanceSetting.system.rawValue
-    @AppStorage(NavigationArrowStyle.storageKey) private var arrowStyleRaw = NavigationArrowStyle.emoji.rawValue
+    @AppStorage(NavigationArrowStyle.storageKey) private var arrowStyleRaw = NavigationArrowStyle.unicode.rawValue
     @State private var share: ShareItem?
     @State private var exportError: String?
 
@@ -137,7 +137,7 @@ struct SettingsView: View {
     }
 
     private var arrowStyleLabel: String {
-        (NavigationArrowStyle(rawValue: arrowStyleRaw) ?? .emoji).title
+        (NavigationArrowStyle(rawValue: arrowStyleRaw) ?? .unicode).title
     }
 
     private var profileSummary: String? {

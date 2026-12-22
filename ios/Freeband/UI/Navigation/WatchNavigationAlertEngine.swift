@@ -68,7 +68,7 @@ struct WatchAlertCandidate: Equatable {
 enum WatchNotificationFormatter {
     static var currentArrowStyle: NavigationArrowStyle {
         let raw = UserDefaults.standard.string(forKey: NavigationArrowStyle.storageKey)
-        return raw.flatMap(NavigationArrowStyle.init(rawValue:)) ?? .emoji
+        return raw.flatMap(NavigationArrowStyle.init(rawValue:)) ?? .unicode
     }
 
     static func formatTurn(
@@ -148,6 +148,9 @@ enum WatchNotificationFormatter {
         if lower.contains("u-turn right") || lower.contains("quay đầu phải") {
             kind = .uTurnRight
             action = "Quay đầu phải"
+        } else if lower.contains("u-turn left") || lower.contains("quay đầu trái") {
+            kind = .uTurnLeft
+            action = "Quay đầu trái"
         } else if lower.contains("u-turn") || lower.contains("quay đầu") {
             kind = .uTurnLeft
             action = "Quay đầu"
@@ -175,6 +178,14 @@ enum WatchNotificationFormatter {
         } else if lower.contains("turn right") || lower.contains("rẽ phải") {
             kind = .right
             action = "Rẽ phải"
+        } else if (lower.contains("roundabout") || lower.contains("vòng xoay") || lower.contains("bùng binh") || lower.contains("vòng xuyến")) &&
+                    (lower.contains("exit") || lower.contains("lối ra")) {
+            kind = .roundaboutExit
+            if let exitNum = extractExitNumber(from: lower) {
+                action = "Ra lối ra số \(exitNum)"
+            } else {
+                action = "Ra lối ra"
+            }
         } else if lower.contains("roundabout") || lower.contains("vòng xoay") || lower.contains("bùng binh") || lower.contains("vòng xuyến") {
             kind = .roundabout
             action = "Vào vòng xoay"
@@ -205,6 +216,20 @@ enum WatchNotificationFormatter {
         }
 
         return (symbol, action, "")
+    }
+
+    private static func extractExitNumber(from lower: String) -> Int? {
+        let pattern = #"(?:exit|lối ra(?:\s*số)?)\s*(\d+)|(\d+)(?:st|nd|rd|th)?\s+exit"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let range = NSRange(lower.startIndex..., in: lower)
+        guard let match = regex.firstMatch(in: lower, range: range) else { return nil }
+        for idx in 1..<match.numberOfRanges {
+            let r = match.range(at: idx)
+            if r.location != NSNotFound, let swiftRange = Range(r, in: lower) {
+                return Int(lower[swiftRange])
+            }
+        }
+        return nil
     }
 }
 

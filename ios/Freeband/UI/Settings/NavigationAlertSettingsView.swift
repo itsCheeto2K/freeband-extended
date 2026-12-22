@@ -45,7 +45,7 @@ struct NavigationAlertSettingsView: View {
     @EnvironmentObject private var link: BandLink
     @Query(sort: \Band.addedAt) private var bands: [Band]
     @AppStorage("selectedBand") private var selectedBandID = ""
-    @AppStorage(NavigationArrowStyle.storageKey) private var storedArrowStyle = NavigationArrowStyle.emoji.rawValue
+    @AppStorage(NavigationArrowStyle.storageKey) private var storedArrowStyle = NavigationArrowStyle.unicode.rawValue
 
     @State private var selectedManeuver: NavigationManeuverKind = .right
     @State private var activeSequence: [ArrowTestItem] = []
@@ -58,7 +58,7 @@ struct NavigationAlertSettingsView: View {
     private static let resultsKey = "freeband.watch.arrowCompatResults"
 
     private var selectedStyle: NavigationArrowStyle {
-        get { NavigationArrowStyle(rawValue: storedArrowStyle) ?? .emoji }
+        get { NavigationArrowStyle(rawValue: storedArrowStyle) ?? .unicode }
     }
 
     private var activeBand: Band? {

@@ -165,11 +165,11 @@ MainActor.assumeIsolated {
     check(truncated.utf8.count <= 32, "Truncated string must fit within maxUTF8Bytes")
     check(String(data: Data(truncated.utf8), encoding: .utf8) == truncated, "Truncated UTF-8 must remain valid")
 
-    // Settings persistence round-trip
-    UserDefaults.standard.set(NavigationArrowStyle.unicode.rawValue, forKey: NavigationArrowStyle.storageKey)
-    check(WatchNotificationFormatter.currentArrowStyle == .unicode, "Arrow style must persist via UserDefaults")
+    // Settings persistence round-trip (default is .unicode per Sprint 3.0.3.1)
+    UserDefaults.standard.set(NavigationArrowStyle.decorative.rawValue, forKey: NavigationArrowStyle.storageKey)
+    check(WatchNotificationFormatter.currentArrowStyle == .decorative, "Arrow style must persist via UserDefaults")
     UserDefaults.standard.removeObject(forKey: NavigationArrowStyle.storageKey)
-    check(WatchNotificationFormatter.currentArrowStyle == .emoji, "Default arrow style must remain .emoji")
+    check(WatchNotificationFormatter.currentArrowStyle == .unicode, "Default arrow style must be .unicode")
 
     // Test formatting must not mutate WatchNavigationAlertEngine production state
     let prevStepState = engine.state(for: 0)
@@ -207,6 +207,38 @@ MainActor.assumeIsolated {
     // Stale candidate from old revision must not confirm on new revision
     engine.confirmDispatched(firstTurn.candidate!)
     check(engine.state(for: 1) == .pending, "Stale candidate from old revision must not mutate new revision state")
+
+    // 8. Sprint 3.0.3.1 Unicode code points, roundabout entry/exit, U-turn, and start/arrival events
+    let expectedUnicode: [(NavigationManeuverKind, String)] = [
+        (.straight, "U+2191"),
+        (.left, "U+2190"),
+        (.right, "U+2192"),
+        (.slightLeft, "U+2196"),
+        (.slightRight, "U+2197"),
+        (.uTurnLeft, "U+21B6"),
+        (.uTurnRight, "U+21B7"),
+        (.roundabout, "U+27F3"),
+        (.roundaboutExit, "U+2197"),
+        (.navigationStarted, "U+25B6"),
+        (.arrival, "U+25CE")
+    ]
+    for (kind, expectedCP) in expectedUnicode {
+        let sym = NavigationArrowRegistry.symbol(for: kind, style: .unicode)
+        check(NavigationArrowRegistry.codePoints(of: sym) == expectedCP, "Unicode code point mismatch for \(kind)")
+    }
+
+    let rbEntry = WatchNotificationFormatter.formatTurn(key: "rb1", distanceMeters: 150, rawInstruction: "Enter roundabout", style: .unicode)
+    check(rbEntry.body == "⟳ Vào vòng xoay", "Roundabout entry must format with ⟳")
+    let rbExit = WatchNotificationFormatter.formatTurn(key: "rb2", distanceMeters: 50, rawInstruction: "Take the 2nd exit at the roundabout onto Lê Lợi", style: .unicode)
+    check(rbExit.body == "↗ Ra lối ra số 2\nLê Lợi", "Roundabout exit must extract exit number and use ↗")
+    let uLeft = WatchNotificationFormatter.formatTurn(key: "ul", distanceMeters: 80, rawInstruction: "Make a U-turn left onto Nguyễn Tri Phương", style: .unicode)
+    check(uLeft.body == "↶ Quay đầu trái\nNguyễn Tri Phương", "U-turn left must use ↶")
+    let uRight = WatchNotificationFormatter.formatTurn(key: "ur", distanceMeters: 80, rawInstruction: "Quay đầu phải vào Hai Bà Trưng", style: .unicode)
+    check(uRight.body == "↷ Quay đầu phải\nHai Bà Trưng", "U-turn right must use ↷")
+    let startPreview = WatchNotificationFormatter.formatPreviewOrTest(maneuver: .navigationStarted, style: .unicode)
+    check(startPreview.body.hasPrefix("▶ Bắt đầu điều hướng"), "Start event must use ▶")
+    let arrPreview = WatchNotificationFormatter.formatPreviewOrTest(maneuver: .arrival, style: .unicode)
+    check(arrPreview.body.hasPrefix("◎ Đến nơi"), "Arrival event must use ◎")
 }
 
 print("PASS: \(passedCount) production Swift navigation assertions passed.")

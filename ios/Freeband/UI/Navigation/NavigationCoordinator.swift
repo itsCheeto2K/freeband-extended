@@ -597,19 +597,23 @@ final class NavigationCoordinator: ObservableObject {
                 remainingDistance = 0
                 remainingTime = 0
                 pendingWatchAlert = nil
+                let arrSymbol = NavigationArrowRegistry.symbol(for: .arrival, style: WatchNotificationFormatter.currentArrowStyle)
+                let arrLine = arrSymbol.isEmpty ? "Đã đến nơi" : "\(arrSymbol) Đã đến nơi"
                 let msg = WatchNotificationFormatter.formatEvent(
                     key: "arrived-\(dest.id)",
-                    line1: "🏁 Đã đến nơi",
+                    line1: arrLine,
                     line2: dest.name
                 )
                 sendWatchAlert(candidate: nil, key: msg.key, title: msg.title, body: msg.body, band: band, model: model)
                 return
             }
             if distToDest <= 150 && nearRouteEnd {
+                let arrSymbol = NavigationArrowRegistry.symbol(for: .arrival, style: WatchNotificationFormatter.currentArrowStyle)
+                let appLine = arrSymbol.isEmpty ? "Sắp đến nơi" : "\(arrSymbol) Sắp đến nơi"
                 let msg = WatchNotificationFormatter.formatEvent(
                     key: "approaching-\(dest.id)",
                     line1: WatchNotificationFormatter.formatWatchDistance(distToDest),
-                    line2: "🏁 Sắp đến nơi",
+                    line2: appLine,
                     line3: dest.name
                 )
                 sendWatchAlert(candidate: nil, key: msg.key, title: msg.title, body: msg.body, band: band, model: model)
@@ -859,10 +863,12 @@ final class NavigationCoordinator: ObservableObject {
         Self.isAnySessionActive = true
         mode = .activeNavigation
 
+        let startSymbol = NavigationArrowRegistry.symbol(for: .navigationStarted, style: WatchNotificationFormatter.currentArrowStyle)
+        let startLine1 = startSymbol.isEmpty ? "Bắt đầu điều hướng" : "\(startSymbol) Bắt đầu điều hướng"
         let startMsg = WatchNotificationFormatter.formatEvent(
             key: "start-\(alertEngine.sessionID.uuidString)",
-            line1: Self.formatDuration(route.expectedTravelTime),
-            line2: "🧭 Bắt đầu đi",
+            line1: startLine1,
+            line2: Self.formatDuration(route.expectedTravelTime),
             line3: destination?.name ?? "Điểm đến"
         )
         sendWatchAlert(candidate: nil, key: startMsg.key, title: startMsg.title, body: startMsg.body, band: band, model: model)

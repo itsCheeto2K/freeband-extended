@@ -1,7 +1,7 @@
 import Foundation
 
 /// Selectable arrow presentation style for Xiaomi Redmi Watch 5 Active turn notifications.
-/// Presentation-only preference: does not affect route matching, progression, or rerouting.
+/// Default is `.unicode` per Sprint 3.0.3.1.
 enum NavigationArrowStyle: String, Codable, CaseIterable, Identifiable {
     case emoji
     case unicode
@@ -30,7 +30,7 @@ enum NavigationArrowStyle: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-/// Canonical maneuver categories mapped to candidate arrow symbols per style.
+/// Canonical maneuver and session-event categories mapped to candidate symbols per style.
 enum NavigationManeuverKind: String, Codable, CaseIterable, Identifiable {
     case straight
     case left
@@ -40,6 +40,8 @@ enum NavigationManeuverKind: String, Codable, CaseIterable, Identifiable {
     case uTurnLeft
     case uTurnRight
     case roundabout
+    case roundaboutExit
+    case navigationStarted
     case arrival
 
     var id: String { rawValue }
@@ -54,12 +56,17 @@ enum NavigationManeuverKind: String, Codable, CaseIterable, Identifiable {
         case .uTurnLeft: return "Quay đầu trái"
         case .uTurnRight: return "Quay đầu phải"
         case .roundabout: return "Vào vòng xoay"
+        case .roundaboutExit: return "Ra lối ra số 2"
+        case .navigationStarted: return "Bắt đầu điều hướng"
         case .arrival: return "Đến nơi"
         }
     }
 
     var sampleStreet: String {
         switch self {
+        case .roundabout: return "Vòng xoay"
+        case .roundaboutExit: return "Đường tiếp theo"
+        case .navigationStarted: return "Huỳnh Văn Bánh"
         case .arrival: return "Điểm đến"
         default: return "Huỳnh Văn Bánh"
         }
@@ -82,6 +89,8 @@ enum NavigationArrowRegistry {
             case .uTurnLeft: return "↩️"
             case .uTurnRight: return "↪️"
             case .roundabout: return "🔄"
+            case .roundaboutExit: return "↗️"
+            case .navigationStarted: return "🧭"
             case .arrival: return "🏁"
             }
         case .unicode:
@@ -94,6 +103,8 @@ enum NavigationArrowRegistry {
             case .uTurnLeft: return "↶"
             case .uTurnRight: return "↷"
             case .roundabout: return "⟳"
+            case .roundaboutExit: return "↗"
+            case .navigationStarted: return "▶"
             case .arrival: return "◎"
             }
         case .decorative:
@@ -106,12 +117,14 @@ enum NavigationArrowRegistry {
             case .uTurnLeft: return "⤺"
             case .uTurnRight: return "⤻"
             case .roundabout: return "⤾"
+            case .roundaboutExit: return "⬈"
+            case .navigationStarted: return "▶"
             case .arrival: return "★"
             }
         }
     }
 
-    /// Formats exact Unicode scalar code points (e.g. "U+27A1 U+FE0F") without stripping variation selectors.
+    /// Formats exact Unicode scalar code points (e.g. "U+2192") without stripping variation selectors.
     static func codePoints(of string: String) -> String {
         string.unicodeScalars.map { String(format: "U+%04X", $0.value) }.joined(separator: " ")
     }

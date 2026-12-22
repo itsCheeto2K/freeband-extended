@@ -363,16 +363,8 @@ final class BandLink: NSObject, ObservableObject {
                 sendCommand(command, encrypted: true)
             }
             let thisRun = run
-            // Release transaction after BLE frame flush without tearing down the held session
-            after(0.45, thisRun) { [weak self] in
-                guard let self, self.activeTransactionID == txID else { return }
-                self.activeTransactionID = nil
-                self.transactionStartedAt = nil
-                self.lastDispatchSuccessAt = Date()
-                self.phase = .done
-                self.note("hold-tx #\(txID): completed")
-            }
-            // Bounded safety timeout if run counter changed or callback stalled
+            scheduleHoldTransactionCheck(txID: txID, thisRun: thisRun, delay: 0.45)
+            // Bounded safety timeout if writeQueue never drains or callback stalled
             DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
                 guard let self, self.activeTransactionID == txID else { return }
                 self.activeTransactionID = nil
@@ -384,6 +376,22 @@ final class BandLink: NSObject, ObservableObject {
             return
         }
         start(target, purpose: .send(commands))
+    }
+
+    private func scheduleHoldTransactionCheck(txID: Int, thisRun: Int, delay: TimeInterval) {
+        after(delay, thisRun) { [weak self] in
+            guard let self, self.activeTransactionID == txID else { return }
+            guard self.writeQueue.isEmpty else {
+                // Do not release while frames are still pending in CoreBluetooth writeQueue
+                self.scheduleHoldTransactionCheck(txID: txID, thisRun: thisRun, delay: 0.25)
+                return
+            }
+            self.activeTransactionID = nil
+            self.transactionStartedAt = nil
+            self.lastDispatchSuccessAt = Date()
+            self.phase = .done
+            self.note("hold-tx #\(txID): completed")
+        }
     }
 
     /// Safely tears down any stuck session/transaction and restarts Stay Connected if enabled.
