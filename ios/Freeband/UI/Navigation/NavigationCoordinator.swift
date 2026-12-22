@@ -124,6 +124,14 @@ final class NavigationCoordinator: ObservableObject {
         let triggerAlongRoute: CLLocationDistance
     }
 
+    private struct PendingWatchAlert {
+        let candidate: WatchAlertCandidate?
+        let key: String
+        let title: String
+        let body: String
+        var retryCount: Int
+    }
+
     private var routeTask: Task<Void, Never>?
     private var etaPrefetchTask: Task<Void, Never>?
     private var rerouteTask: Task<Void, Never>?
@@ -131,14 +139,16 @@ final class NavigationCoordinator: ObservableObject {
     private var etaDirections: [MKDirections] = []
     private var lastAlertKey: String?
     private var offRouteCount = 0
+    private var offRouteStartTime: Date?
     private var activeGeometryIndex: RouteGeometryIndex?
     private var stepAnchors: [StepAnchor] = []
     private var lastMatchTimestamp: Date?
-    private var pendingWatchAlert: (candidate: WatchAlertCandidate?, key: String, title: String, body: String)?
+    private var pendingWatchAlert: PendingWatchAlert?
+    private var hasActiveDispatch = false
 
     private static let savedTripsKey = "freeband.nav.savedTrips"
-    private static let baseOffRouteThresholdMeters: CLLocationDistance = 50
-    private static let maneuverPassMeters: CLLocationDistance = 15
+    private static let maxPendingRetries = 3
+    private static let maxManeuverPassMeters: CLLocationDistance = 15
     private static let arrivalThresholdMeters: CLLocationDistance = 35
 
     var transportMode: PlaceTransportMode {
@@ -555,11 +565,14 @@ final class NavigationCoordinator: ObservableObject {
             displayedUserCoordinate = userLocation.coordinate
         }
 
-        // 2. Check arrival at destination
+        // 2. Check arrival at destination (requires both proximity AND near end of actual route)
+        let totalLen = max(activeGeometryIndex?.totalLengthMeters ?? route.distance, 1)
+        let remAlong = max(0, totalLen - distanceAlongActiveRoute)
         if let dest = destination {
             let destLoc = CLLocation(latitude: dest.coordinate.latitude, longitude: dest.coordinate.longitude)
             let distToDest = userLocation.distance(from: destLoc)
-            if distToDest <= Self.arrivalThresholdMeters {
+            let nearRouteEnd = remAlong <= 120 || route.distance <= 150
+            if distToDest <= Self.arrivalThresholdMeters && nearRouteEnd {
                 mode = .arrived
                 remainingDistance = 0
                 remainingTime = 0
@@ -572,7 +585,7 @@ final class NavigationCoordinator: ObservableObject {
                 sendWatchAlert(candidate: nil, key: msg.key, title: msg.title, body: msg.body, band: band, model: model)
                 return
             }
-            if distToDest <= 150 {
+            if distToDest <= 150 && nearRouteEnd {
                 let msg = WatchNotificationFormatter.formatEvent(
                     key: "approaching-\(dest.id)",
                     line1: WatchNotificationFormatter.formatWatchDistance(distToDest),
@@ -583,20 +596,25 @@ final class NavigationCoordinator: ObservableObject {
             }
         }
 
-        // 3. Advance maneuvers along route distance (handles skipped boundaries & closely spaced turns)
+        // 3. Advance maneuvers along route distance (adaptive pass margin; only when match is not .low)
         if !stepAnchors.isEmpty {
             let progress = distanceAlongActiveRoute
-            while currentStepIndex + 1 < stepAnchors.count {
-                let anchor = stepAnchors[currentStepIndex]
-                if progress >= anchor.triggerAlongRoute + Self.maneuverPassMeters {
-                    alertEngine.markManeuverCompleted(stepIndex: currentStepIndex)
-                    if pendingWatchAlert?.candidate?.stepIndex == currentStepIndex {
-                        pendingWatchAlert = nil
+            if lastMatchConfidence != .low {
+                while currentStepIndex + 1 < stepAnchors.count {
+                    let anchor = stepAnchors[currentStepIndex]
+                    let nextAnchor = stepAnchors[currentStepIndex + 1]
+                    let gapToNext = max(0, nextAnchor.triggerAlongRoute - anchor.triggerAlongRoute)
+                    let adaptivePass = min(Self.maxManeuverPassMeters, max(3.0, gapToNext * 0.45))
+                    if progress >= anchor.triggerAlongRoute + adaptivePass {
+                        alertEngine.markManeuverCompleted(stepIndex: currentStepIndex)
+                        if pendingWatchAlert?.candidate?.stepIndex == currentStepIndex {
+                            pendingWatchAlert = nil
+                        }
+                        diagnostics.record("STEP_ADVANCE", "completed step=\(currentStepIndex) along=\(Int(progress))m gap=\(Int(gapToNext))m")
+                        currentStepIndex += 1
+                    } else {
+                        break
                     }
-                    diagnostics.record("STEP_ADVANCE", "completed step=\(currentStepIndex) along=\(Int(progress))m")
-                    currentStepIndex += 1
-                } else {
-                    break
                 }
             }
 
@@ -625,41 +643,92 @@ final class NavigationCoordinator: ObservableObject {
             }
         }
 
-        // 4. Independent off-route detection using raw GPS cross-track distance + accuracy
+        // 4. Confidence-aware independent off-route detection (raw GPS cross-track + accuracy + course + sustained time)
         let rawCrossTrack = matchResult?.crossTrackDistance ?? Self.minimumSegmentDistance(from: userLocation.coordinate, to: route.polyline)
-        let offRouteLimit = max(Self.baseOffRouteThresholdMeters, userLocation.horizontalAccuracy * 1.4)
-        if rawCrossTrack > offRouteLimit {
+        let baseLimit: CLLocationDistance = (transportMode == .walking) ? 35 : 50
+        let offRouteLimit = max(baseLimit, userLocation.horizontalAccuracy * 1.4)
+        let isStationary = userLocation.speed >= 0 && userLocation.speed < 0.6
+        let courseDiverged: Bool = {
+            guard let segBearing = matchResult?.segmentBearing,
+                  userLocation.speed >= 2.0,
+                  userLocation.course >= 0,
+                  userLocation.courseAccuracy >= 0,
+                  userLocation.courseAccuracy <= 45 else { return false }
+            return abs(RouteGeometryIndex.shortestAngleDelta(from: userLocation.course, to: segBearing)) > 65
+        }()
+
+        if rawCrossTrack > offRouteLimit && !(isStationary && rawCrossTrack < offRouteLimit * 1.5) {
             offRouteCount += 1
-            diagnostics.record("OFF_ROUTE", "count=\(offRouteCount) xtrack=\(Int(rawCrossTrack))m limit=\(Int(offRouteLimit))m")
-            if offRouteCount >= 3 && !isRerouting {
+            if offRouteStartTime == nil { offRouteStartTime = userLocation.timestamp }
+            let sustained = userLocation.timestamp.timeIntervalSince(offRouteStartTime ?? userLocation.timestamp)
+            diagnostics.record("OFF_ROUTE", "count=\(offRouteCount) dt=\(String(format: "%.1f", sustained))s xtrack=\(Int(rawCrossTrack))m limit=\(Int(offRouteLimit))m courseDiv=\(courseDiverged)")
+
+            let shouldReroute = (offRouteCount >= 3 && sustained >= 4.0) ||
+                (courseDiverged && offRouteCount >= 2 && sustained >= 3.0 && rawCrossTrack > offRouteLimit * 1.2)
+            if shouldReroute && !isRerouting {
                 triggerReroute(from: userLocation, band: band, model: model)
             }
         } else {
             offRouteCount = 0
+            offRouteStartTime = nil
         }
 
         // 5. Remaining distance & time from route progress
-        let totalLen = max(activeGeometryIndex?.totalLengthMeters ?? route.distance, 1)
-        let remAlong = max(0, totalLen - distanceAlongActiveRoute)
         remainingDistance = remAlong
         remainingTime = route.expectedTravelTime * min(remAlong / totalLen, 1.0)
     }
 
     func flushPendingWatchAlertIfReady(band: Band?, model: AppModel) {
         guard mode == .activeNavigation || mode == .arrived,
-              let pending = pendingWatchAlert,
+              var pending = pendingWatchAlert,
               !model.link.phase.isBusy else {
             return
         }
+        // Revalidate queued alert against current session, route revision, maneuver progress, and retry budget
+        if let candidate = pending.candidate {
+            guard candidate.sessionID == alertEngine.sessionID,
+                  candidate.routeRevisionID == alertEngine.routeRevisionID,
+                  candidate.stepIndex >= currentStepIndex,
+                  alertEngine.state(for: candidate.stepIndex) != .completed else {
+                pendingWatchAlert = nil
+                diagnostics.record("ALERT_SUPPRESSED", AlertSuppressionReason.staleRouteRevision.rawValue)
+                return
+            }
+        }
+        guard pending.retryCount < Self.maxPendingRetries else {
+            pendingWatchAlert = nil
+            diagnostics.record("ALERT_SUPPRESSED", AlertSuppressionReason.retryLimitReached.rawValue)
+            return
+        }
+        pending.retryCount += 1
         pendingWatchAlert = nil
         sendWatchAlert(
             candidate: pending.candidate,
             key: pending.key,
             title: pending.title,
             body: pending.body,
+            retryCount: pending.retryCount,
             band: band,
             model: model
         )
+    }
+
+    func handleLinkPhaseChange(_ phase: BandLink.Phase) {
+        guard hasActiveDispatch else { return }
+        switch phase {
+        case .done:
+            hasActiveDispatch = false
+            diagnostics.record("DISPATCH_COMPLETED", "ble_session=done")
+        case .failed(let message):
+            hasActiveDispatch = false
+            watchNotificationStatus = "Gửi đồng hồ thất bại"
+            diagnostics.record("DISPATCH_FAILED", "reason=\(message)")
+        case .partial(let reason):
+            hasActiveDispatch = false
+            diagnostics.record("DISPATCH_PARTIAL", "reason=\(reason)")
+        default:
+            break
+        }
     }
 
     func exitRoutePreview(returnToDetail: Bool) {
@@ -706,7 +775,9 @@ final class NavigationCoordinator: ObservableObject {
         remainingTime = 0
         isRerouting = false
         offRouteCount = 0
+        offRouteStartTime = nil
         lastAlertKey = nil
+        hasActiveDispatch = false
         watchNotificationStatus = nil
         alertEngine.reset()
         mode = .exploring
@@ -875,6 +946,7 @@ final class NavigationCoordinator: ObservableObject {
         key: String,
         title: String,
         body: String,
+        retryCount: Int = 0,
         band: Band?,
         model: AppModel
     ) {
@@ -893,10 +965,13 @@ final class NavigationCoordinator: ObservableObject {
             return
         }
         guard !model.link.phase.isBusy else {
-            // Queue latest urgent alert instead of permanently dropping it or marking it dispatched
-            pendingWatchAlert = (candidate: candidate, key: key, title: title, body: body)
-            watchNotificationStatus = "Đang chờ đồng hồ rảnh..."
-            diagnostics.record("ALERT_QUEUED", "\(AlertSuppressionReason.bleBusy.rawValue) key=\(key)")
+            if retryCount < Self.maxPendingRetries {
+                pendingWatchAlert = PendingWatchAlert(candidate: candidate, key: key, title: title, body: body, retryCount: retryCount)
+                watchNotificationStatus = "Đang chờ đồng hồ rảnh..."
+                diagnostics.record("ALERT_QUEUED", "\(AlertSuppressionReason.bleBusy.rawValue) key=\(key) retry=\(retryCount)")
+            } else {
+                diagnostics.record("ALERT_SUPPRESSED", AlertSuppressionReason.retryLimitReached.rawValue)
+            }
             return
         }
 
@@ -904,9 +979,10 @@ final class NavigationCoordinator: ObservableObject {
         if let candidate {
             alertEngine.confirmDispatched(candidate)
         }
+        hasActiveDispatch = true
         model.notify(band, title: title, body: body)
-        watchNotificationStatus = "Đã gửi đến \(band.shortName)"
-        diagnostics.record("ALERT_DISPATCHED", "key=\(key) title=\(title)")
+        watchNotificationStatus = "Đang gửi đến \(band.shortName)"
+        diagnostics.record("DISPATCH_STARTED", "key=\(key) title=\(title)")
     }
 
     private func loadSavedTrips() {

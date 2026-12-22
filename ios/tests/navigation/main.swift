@@ -2,104 +2,136 @@ import CoreLocation
 import Foundation
 import MapKit
 
-// Deterministic GPS Replay & Navigation Reliability Test Harness for Sprint 3 & 3.0.1.
-// Run on macOS with Xcode / Swift toolchain (`swift ios/tests/navigation/main.swift`).
+// Production Swift Automated Test Suite for Sprint 3.0.2.
+// Compiled directly against:
+// - ios/Freeband/UI/Navigation/RouteMapMatcher.swift
+// - ios/Freeband/UI/Navigation/NavigationDiagnosticsLogger.swift
+// - ios/Freeband/UI/Navigation/WatchNavigationAlertEngine.swift
+
+var passedCount = 0
 
 func check(_ condition: @autoclosure () -> Bool, _ message: String) {
     if !condition() {
         fputs("FAIL: \(message)\n", stderr)
         exit(1)
     }
+    passedCount += 1
 }
 
-func bearingDegrees(from a: CLLocationCoordinate2D, to b: CLLocationCoordinate2D) -> Double {
-    let lat1 = a.latitude * .pi / 180
-    let lon1 = a.longitude * .pi / 180
-    let lat2 = b.latitude * .pi / 180
-    let lon2 = b.longitude * .pi / 180
-    let dLon = lon2 - lon1
-    let y = sin(dLon) * cos(lat2)
-    let x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
-    return (atan2(y, x) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
+func makeLoc(
+    lat: Double,
+    lon: Double,
+    acc: Double = 10,
+    speed: Double = 10,
+    course: Double = -1,
+    courseAcc: Double = 10,
+    ts: TimeInterval = 1000
+) -> CLLocation {
+    CLLocation(
+        coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon),
+        altitude: 0,
+        horizontalAccuracy: acc,
+        verticalAccuracy: 10,
+        course: course,
+        courseAccuracy: courseAcc,
+        speed: speed,
+        speedAccuracy: 1,
+        timestamp: Date(timeIntervalSince1970: ts)
+    )
 }
 
-func shortestDelta(_ a: Double, _ b: Double) -> Double {
-    var d = (b - a).truncatingRemainder(dividingBy: 360)
-    if d > 180 { d -= 360 }
-    if d < -180 { d += 360 }
-    return d
+// 1. Straight road & parallel/perpendicular road matching (RouteGeometryIndex)
+var mainCoords = [
+    CLLocationCoordinate2D(latitude: 10.7700, longitude: 106.6900),
+    CLLocationCoordinate2D(latitude: 10.7700, longitude: 106.6950),
+    CLLocationCoordinate2D(latitude: 10.7700, longitude: 106.7000)
+]
+let mainPolyline = MKPolyline(coordinates: &mainCoords, count: mainCoords.count)
+let mainIndex = RouteGeometryIndex(polyline: mainPolyline)
+check(mainIndex.segments.count == 2, "RouteGeometryIndex must build 2 segments")
+check(mainIndex.totalLengthMeters > 900, "Total route length must be > 900m")
+
+// Lateral GPS noise (12m south of main road) with eastbound course (90 deg) -> HIGH confidence
+let noisyEast = makeLoc(lat: 10.7699, lon: 106.6930, acc: 10, speed: 10, course: 90, courseAcc: 10, ts: 1001)
+let m1 = mainIndex.match(location: noisyEast, previousDistanceAlongRoute: 200, elapsedSeconds: 10)
+check(m1 != nil && m1!.confidence == .high, "Lateral 12m noise with aligned course must match HIGH")
+check(abs(m1!.matchedCoordinate.latitude - 10.7700) < 0.00002, "Matched coordinate must project onto main road")
+
+// Low-speed invalid course should NOT penalize valid segment
+let slowWalk = makeLoc(lat: 10.77005, lon: 106.6940, acc: 10, speed: 0.4, course: 270, courseAcc: 10, ts: 1002)
+let mSlow = mainIndex.match(location: slowWalk, previousDistanceAlongRoute: 300, elapsedSeconds: 5)
+check(mSlow != nil && mSlow!.confidence != .low, "Low-speed invalid course must be ignored by heading penalty")
+
+// 2. Route loop / U-turn continuity & backward recovery
+var loopCoords = [
+    CLLocationCoordinate2D(latitude: 10.7700, longitude: 106.6900),
+    CLLocationCoordinate2D(latitude: 10.7700, longitude: 106.6950),
+    CLLocationCoordinate2D(latitude: 10.7705, longitude: 106.6950),
+    CLLocationCoordinate2D(latitude: 10.7705, longitude: 106.6900)
+]
+let loopPolyline = MKPolyline(coordinates: &loopCoords, count: loopCoords.count)
+let loopIndex = RouteGeometryIndex(polyline: loopPolyline)
+// Going eastbound at start of loop -> must match segment 0 (eastbound), not segment 2 (westbound return)
+let eastAtLoop = makeLoc(lat: 10.7702, lon: 106.6920, acc: 15, speed: 10, course: 90, courseAcc: 10, ts: 1005)
+let mLoop = loopIndex.match(location: eastAtLoop, previousDistanceAlongRoute: 180, elapsedSeconds: 3)
+check(mLoop?.segmentIndex == 0, "Parallel U-turn return must not cause forward teleportation")
+
+// 3. Intentional route deviation (> 75m cross-track) -> LOW confidence
+let offRoute = makeLoc(lat: 10.7710, lon: 106.6930, acc: 10, speed: 10, course: 0, courseAcc: 10, ts: 1010)
+let mOff = mainIndex.match(location: offRoute, previousDistanceAlongRoute: 300, elapsedSeconds: 5)
+check(mOff?.confidence == .low && mOff!.crossTrackDistance > 90, "Intentional deviation must yield LOW confidence")
+
+// 4. LocationJumpValidator: duplicate timestamp, sudden jump, GPS outage recovery
+let baseLoc = makeLoc(lat: 10.7700, lon: 106.6900, acc: 10, ts: 1000)
+let dupLoc = makeLoc(lat: 10.7700, lon: 106.6901, acc: 10, ts: 1000)
+let jumpLoc = makeLoc(lat: 10.7900, lon: 106.7100, acc: 10, ts: 1001)
+let recoveredLoc = makeLoc(lat: 10.7800, lon: 106.7000, acc: 15, ts: 1025)
+check(!LocationJumpValidator.isPlausible(candidate: dupLoc, previous: baseLoc), "Duplicate timestamp must be rejected")
+check(!LocationJumpValidator.isPlausible(candidate: jumpLoc, previous: baseLoc, maxSpeedMetersPerSecond: 65), "Sudden jump must be rejected")
+check(LocationJumpValidator.isPlausible(candidate: recoveredLoc, previous: baseLoc, maxSpeedMetersPerSecond: 65), "Recovery after >15s outage must succeed")
+
+// 5. WatchNavigationAlertEngine & WatchNotificationFormatter (MainActor)
+MainActor.assumeIsolated {
+    let engine = WatchNavigationAlertEngine()
+    engine.estimatedLatencySeconds = 0
+    engine.verbosity = .standard // [200, 50]
+    engine.startNewSession()
+
+    // First sample already inside 50m -> triggers near alert (50m) and consumes 200m
+    let r1 = engine.evaluateTurn(stepIndex: 1, rawInstruction: "Turn right onto Huỳnh Văn Bánh", distanceMeters: 45, speedMetersPerSecond: 8)
+    check(r1.candidate != nil && r1.candidate!.milestoneMeters == 50, "Sample inside 50m must trigger near milestone")
+    check(r1.candidate!.message.body.contains("➡️ Rẽ phải"), "Verified arrow emoji must be preserved")
+    check(r1.candidate!.message.body.contains("Huỳnh Văn Bánh"), "Street name must be preserved")
+
+    // Before confirmDispatched (e.g. BLE_BUSY), same milestone remains eligible
+    let rRetry = engine.evaluateTurn(stepIndex: 1, rawInstruction: "Turn right onto Huỳnh Văn Bánh", distanceMeters: 42, speedMetersPerSecond: 8)
+    check(rRetry.candidate != nil, "Unconfirmed BLE_BUSY alert must remain eligible")
+
+    engine.confirmDispatched(rRetry.candidate!)
+    let rDup = engine.evaluateTurn(stepIndex: 1, rawInstruction: "Turn right onto Huỳnh Văn Bánh", distanceMeters: 38, speedMetersPerSecond: 8)
+    check(rDup.candidate == nil, "Dispatched alert must be deduplicated")
+
+    // Consecutive identical right turn (stepIndex 2) must still be eligible
+    let r2 = engine.evaluateTurn(stepIndex: 2, rawInstruction: "Turn right onto Lê Văn Sỹ", distanceMeters: 48, speedMetersPerSecond: 8)
+    check(r2.candidate != nil && r2.candidate!.stepIndex == 2, "Consecutive right turn must remain eligible")
+
+    // Completed maneuver must be suppressed
+    engine.markManeuverCompleted(stepIndex: 2)
+    let rDone = engine.evaluateTurn(stepIndex: 2, rawInstruction: "Turn right onto Lê Văn Sỹ", distanceMeters: 20, speedMetersPerSecond: 8)
+    check(rDone.suppressedReason == .maneuverCompleted, "Completed maneuver must return MANEUVER_COMPLETED")
+
+    // Reroute increments revision ID
+    let prevRev = engine.routeRevisionID
+    engine.resetForReroute()
+    check(engine.routeRevisionID == prevRev + 1, "Reroute must increment routeRevisionID")
+
+    // Diagnostics logger separates critical events from sampled MATCH logs
+    let logger = NavigationDiagnosticsLogger()
+    logger.isEnabled = true
+    logger.clear()
+    logger.record("STEP_ADVANCE", "step=1")
+    logger.record("MATCH", "sample1", forceSample: true)
+    check(logger.criticalEvents.count == 1 && logger.gpsSamples.count == 1, "Diagnostics must separate critical and GPS sample buffers")
 }
 
-// 1. Straight road with lateral GPS noise & parallel alley (course alignment prevents alley snap)
-let mainRoadA = CLLocationCoordinate2D(latitude: 10.7700, longitude: 106.6900) // Eastbound (~90 deg)
-let mainRoadB = CLLocationCoordinate2D(latitude: 10.7700, longitude: 106.7000)
-let mainBearing = bearingDegrees(from: mainRoadA, to: mainRoadB)
-let alleyBearing = 0.0 // Northbound alley perpendicular to main road
-check(abs(shortestDelta(90.0, mainBearing)) < 2.0, "Main road bearing should be ~90 deg")
-check(abs(shortestDelta(90.0, alleyBearing)) == 90.0, "Perpendicular alley incurs 90 deg heading penalty")
-
-// 2. Sudden GPS jump validation
-let prev = CLLocation(
-    coordinate: mainRoadA,
-    altitude: 0,
-    horizontalAccuracy: 10,
-    verticalAccuracy: 10,
-    timestamp: Date(timeIntervalSince1970: 1000)
-)
-let spike = CLLocation(
-    coordinate: CLLocationCoordinate2D(latitude: 10.8000, longitude: 106.7000), // > 3.4 km in 1s
-    altitude: 0,
-    horizontalAccuracy: 15,
-    verticalAccuracy: 10,
-    timestamp: Date(timeIntervalSince1970: 1001)
-)
-let dt = spike.timestamp.timeIntervalSince(prev.timestamp)
-let maxPlausible = 65.0 * dt + max(spike.horizontalAccuracy, 20) + max(prev.horizontalAccuracy, 20)
-check(spike.distance(from: prev) > maxPlausible, "Sudden 3.4km/1s jump must be rejected as physically implausible")
-
-// 3. Maneuver boundary skip & consecutive right turns
-let maneuverTriggers: [Double] = [500, 900, 1200, 1260] // 2 consecutive turns + closely spaced turn
-let passMargin = 15.0
-var stepIdx = 0
-var completed: Set<Int> = []
-let progressTrace: [Double] = [310, 460, 520, 710, 860, 930, 1220, 1280] // skips across boundaries
-
-for p in progressTrace {
-    while stepIdx + 1 < maneuverTriggers.count && p >= maneuverTriggers[stepIdx] + passMargin {
-        completed.insert(stepIdx)
-        stepIdx += 1
-    }
-}
-check(stepIdx == 3, "Maneuver index must advance cleanly across boundary skips to final step 3, got \(stepIdx)")
-check(completed == [0, 1, 2], "All prior maneuvers must be marked completed, got \(completed)")
-
-// 4. Alert threshold crossing without exact equality (65m -> 35m crosses 50m)
-let milestones: [Double] = [50, 200] // sorted ascending
-var fired: Set<String> = []
-func checkMilestone(step: Int, dist: Double) -> Double? {
-    for m in milestones {
-        let key = "step-\(step)-m\(Int(m))"
-        if !fired.contains(key) && dist <= m {
-            fired.insert(key)
-            for farther in milestones where farther > m {
-                fired.insert("step-\(step)-m\(Int(farther))")
-            }
-            return m
-        }
-    }
-    return nil
-}
-
-check(checkMilestone(step: 0, dist: 65) == nil, "65m should not fire 50m threshold")
-check(checkMilestone(step: 0, dist: 35) == 50, "Jumping 65m->35m must fire 50m milestone")
-check(checkMilestone(step: 0, dist: 25) == nil, "Duplicate 50m alert for same step must be suppressed")
-check(checkMilestone(step: 1, dist: 45) == 50, "Consecutive right turn step 1 must still fire its 50m alert")
-
-// 5. Reroute revision invalidates old keys
-var routeRevision = 0
-let keyRev0 = "sess-rev\(routeRevision)-step1-m50"
-routeRevision += 1
-let keyRev1 = "sess-rev\(routeRevision)-step1-m50"
-check(keyRev0 != keyRev1, "Reroute revision must isolate notification identities")
-
-print("PASS: All Sprint 3.0.1 GPS replay & maneuver invariants passed.")
+print("PASS: \(passedCount) production Swift navigation assertions passed.")

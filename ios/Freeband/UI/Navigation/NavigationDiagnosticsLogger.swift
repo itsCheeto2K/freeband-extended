@@ -11,6 +11,7 @@ enum AlertSuppressionReason: String, Codable {
     case bluetoothDisconnected = "BLUETOOTH_DISCONNECTED"
     case bleBusy = "BLE_BUSY"
     case previewMode = "PREVIEW_MODE"
+    case retryLimitReached = "RETRY_LIMIT_REACHED"
 }
 
 struct NavigationDiagnosticEvent: Codable, Identifiable {
@@ -21,33 +22,52 @@ struct NavigationDiagnosticEvent: Codable, Identifiable {
 }
 
 /// Opt-in ring-buffered diagnostic logger for real-world navigation troubleshooting.
-/// Off by default; stores logs locally in memory only and supports local export.
+/// Separates critical navigation/notification lifecycle events from high-frequency GPS samples
+/// so a 15–30 minute trip never evicts turn, reroute, or BLE dispatch records.
 @MainActor
 final class NavigationDiagnosticsLogger: ObservableObject {
     @AppStorage("freeband.nav.diagnosticsEnabled") var isEnabled: Bool = false {
         willSet { objectWillChange.send() }
     }
 
-    @Published private(set) var events: [NavigationDiagnosticEvent] = []
-    private static let maxEvents = 400
+    @Published private(set) var criticalEvents: [NavigationDiagnosticEvent] = []
+    @Published private(set) var gpsSamples: [NavigationDiagnosticEvent] = []
 
-    func record(_ category: String, _ details: String) {
+    private var lastGPSSampleLogTime: Date?
+    private static let maxCriticalEvents = 300
+    private static let maxGPSSamples = 200
+    private static let routineGPSSampleInterval: TimeInterval = 3.0
+
+    var events: [NavigationDiagnosticEvent] {
+        (criticalEvents + gpsSamples).sorted { $0.timestamp < $1.timestamp }
+    }
+
+    func record(_ category: String, _ details: String, forceSample: Bool = false) {
         guard isEnabled else { return }
-        events.append(
-            NavigationDiagnosticEvent(
-                id: UUID(),
-                timestamp: Date(),
-                category: category,
-                details: details
-            )
-        )
-        if events.count > Self.maxEvents {
-            events.removeFirst(events.count - Self.maxEvents)
+        let now = Date()
+        let event = NavigationDiagnosticEvent(id: UUID(), timestamp: now, category: category, details: details)
+
+        if category == "MATCH" {
+            if !forceSample, let last = lastGPSSampleLogTime, now.timeIntervalSince(last) < Self.routineGPSSampleInterval {
+                return
+            }
+            lastGPSSampleLogTime = now
+            gpsSamples.append(event)
+            if gpsSamples.count > Self.maxGPSSamples {
+                gpsSamples.removeFirst(gpsSamples.count - Self.maxGPSSamples)
+            }
+        } else {
+            criticalEvents.append(event)
+            if criticalEvents.count > Self.maxCriticalEvents {
+                criticalEvents.removeFirst(criticalEvents.count - Self.maxCriticalEvents)
+            }
         }
     }
 
     func clear() {
-        events.removeAll()
+        criticalEvents.removeAll()
+        gpsSamples.removeAll()
+        lastGPSSampleLogTime = nil
     }
 
     func exportText() -> String {

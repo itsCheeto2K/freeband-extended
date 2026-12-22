@@ -594,8 +594,9 @@ struct NavigationMapView: View {
                 fitCameraToRoutePreview()
             }
         }
-        .onChange(of: model.link.phase.isBusy) { _, busy in
-            if !busy {
+        .onChange(of: model.link.phase) { _, newPhase in
+            nav.handleLinkPhaseChange(newPhase)
+            if !newPhase.isBusy {
                 nav.flushPendingWatchAlertIfReady(band: activeBand, model: model)
             }
         }

@@ -6,7 +6,23 @@ on:
   workflow_dispatch:
 
 jobs:
+  swift-tests:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile and run Swift navigation tests
+        run: |
+          swiftc \
+            ios/Freeband/UI/Navigation/RouteMapMatcher.swift \
+            ios/Freeband/UI/Navigation/NavigationDiagnosticsLogger.swift \
+            ios/Freeband/UI/Navigation/WatchNavigationAlertEngine.swift \
+            ios/tests/navigation/main.swift \
+            -o /tmp/freeband_nav_tests
+          /tmp/freeband_nav_tests
+
   build-ipa:
+    needs: swift-tests
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

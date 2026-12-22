@@ -181,6 +181,7 @@ final class NavigationLocationManager: NSObject, ObservableObject, CLLocationMan
     let headingManager = NavigationHeadingManager()
 
     var isActiveNavigation = false
+    private var maxPlausibleSpeed: CLLocationSpeed = 65.0
     private var consecutiveJumpRejections = 0
 
     private let manager = CLLocationManager()
@@ -218,12 +219,14 @@ final class NavigationLocationManager: NSObject, ObservableObject, CLLocationMan
             manager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
             manager.distanceFilter = kCLDistanceFilterNone
             manager.activityType = transportMode == .walking ? .fitness : .automotiveNavigation
+            maxPlausibleSpeed = transportMode == .walking ? 15.0 : 65.0
             manager.pausesLocationUpdatesAutomatically = false
             manager.allowsBackgroundLocationUpdates = true
         } else {
             manager.desiredAccuracy = kCLLocationAccuracyBest
             manager.distanceFilter = kCLDistanceFilterNone
             manager.activityType = .other
+            maxPlausibleSpeed = 65.0
             manager.pausesLocationUpdatesAutomatically = true
             manager.allowsBackgroundLocationUpdates = false
             consecutiveJumpRejections = 0
@@ -292,10 +295,14 @@ final class NavigationLocationManager: NSObject, ObservableObject, CLLocationMan
 
             let age = Date().timeIntervalSince(latest.timestamp)
             let maxAge: TimeInterval = self.isActiveNavigation ? 15 : 60
-            guard age <= maxAge else { return }
+            guard age >= -5.0, age <= maxAge else { return }
 
             if self.isActiveNavigation &&
-                !LocationJumpValidator.isPlausible(candidate: latest, previous: self.lastLocation) &&
+                !LocationJumpValidator.isPlausible(
+                    candidate: latest,
+                    previous: self.lastLocation,
+                    maxSpeedMetersPerSecond: self.maxPlausibleSpeed
+                ) &&
                 self.consecutiveJumpRejections < 2 {
                 self.consecutiveJumpRejections += 1
                 #if DEBUG

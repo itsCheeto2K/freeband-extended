@@ -17,6 +17,7 @@ struct RouteMatchResult: Equatable {
     let segmentIndex: Int
     let segmentBearing: CLLocationDirection
     let confidence: RouteMatchConfidence
+    let scoreMarginToSecondBest: Double
 
     static func == (lhs: RouteMatchResult, rhs: RouteMatchResult) -> Bool {
         lhs.segmentIndex == rhs.segmentIndex &&
@@ -110,7 +111,8 @@ struct RouteGeometryIndex {
         }
 
         var bestScore = Double.greatestFiniteMagnitude
-        var bestResult: RouteMatchResult?
+        var secondBestDistinctScore = Double.greatestFiniteMagnitude
+        var bestCandidate: (coord: CLLocationCoordinate2D, along: CLLocationDistance, crossTrack: CLLocationDistance, segIndex: Int, bearing: CLLocationDirection)?
 
         for seg in segments {
             let dx = seg.endPoint.x - seg.startPoint.x
@@ -142,7 +144,7 @@ struct RouteGeometryIndex {
                 }
             }
 
-            // 3. Monotonic continuity penalty (prevents jumping backward or teleporting to overlapping loops)
+            // 3. Monotonic continuity penalty (soft enough to allow legitimate turnaround recovery)
             if let prevAlong = previousDistanceAlongRoute {
                 let delta = along - prevAlong
                 if delta < -25 {
@@ -153,29 +155,39 @@ struct RouteGeometryIndex {
             }
 
             if score < bestScore {
-                bestScore = score
-                let confidence: RouteMatchConfidence
-                let headingBad = hasValidCourse && abs(Self.shortestAngleDelta(from: location.course, to: seg.bearingDegrees)) > 75
-                if crossTrack <= max(28.0, location.horizontalAccuracy * 1.1) && !headingBad {
-                    confidence = .high
-                } else if crossTrack <= max(50.0, location.horizontalAccuracy * 1.5) && !headingBad {
-                    confidence = .medium
-                } else {
-                    confidence = .low
+                if let prevBest = bestCandidate, abs(along - prevBest.along) > 35 {
+                    secondBestDistinctScore = min(secondBestDistinctScore, bestScore)
                 }
-
-                bestResult = RouteMatchResult(
-                    matchedCoordinate: projCoord,
-                    distanceAlongRoute: along,
-                    crossTrackDistance: crossTrack,
-                    segmentIndex: seg.index,
-                    segmentBearing: seg.bearingDegrees,
-                    confidence: confidence
-                )
+                bestScore = score
+                bestCandidate = (projCoord, along, crossTrack, seg.index, seg.bearingDegrees)
+            } else if let best = bestCandidate, abs(along - best.along) > 35, score < secondBestDistinctScore {
+                secondBestDistinctScore = score
             }
         }
 
-        return bestResult
+        guard let best = bestCandidate else { return nil }
+        let margin = secondBestDistinctScore.isFinite ? (secondBestDistinctScore - bestScore) : 10.0
+        let headingBad = hasValidCourse && abs(Self.shortestAngleDelta(from: location.course, to: best.bearing)) > 75
+        let isAmbiguous = margin < 0.35
+
+        let confidence: RouteMatchConfidence
+        if best.crossTrack <= max(28.0, location.horizontalAccuracy * 1.1) && !headingBad && !isAmbiguous {
+            confidence = .high
+        } else if best.crossTrack <= max(50.0, location.horizontalAccuracy * 1.5) && !headingBad {
+            confidence = (isAmbiguous && !hasValidCourse) ? .low : .medium
+        } else {
+            confidence = .low
+        }
+
+        return RouteMatchResult(
+            matchedCoordinate: best.coord,
+            distanceAlongRoute: best.along,
+            crossTrackDistance: best.crossTrack,
+            segmentIndex: best.segIndex,
+            segmentBearing: best.bearing,
+            confidence: confidence,
+            scoreMarginToSecondBest: margin
+        )
     }
 
     static func bearing(from a: CLLocationCoordinate2D, to b: CLLocationCoordinate2D) -> CLLocationDirection {
@@ -200,19 +212,25 @@ struct RouteGeometryIndex {
 
 /// Evaluates whether a raw GPS sample is physically plausible given the last accepted sample.
 enum LocationJumpValidator {
-    static func isPlausible(candidate: CLLocation, previous: CLLocation?) -> Bool {
+    static func isPlausible(
+        candidate: CLLocation,
+        previous: CLLocation?,
+        maxSpeedMetersPerSecond: CLLocationSpeed = 65.0
+    ) -> Bool {
         guard CLLocationCoordinate2DIsValid(candidate.coordinate),
               candidate.horizontalAccuracy >= 0 else {
             return false
         }
         guard let previous else { return true }
         let dt = candidate.timestamp.timeIntervalSince(previous.timestamp)
+        // Reject duplicate or out-of-order timestamps
         guard dt > 0 else { return false }
+        // Allow clean recovery after a temporary GPS signal outage (> 15s)
+        if dt > 15.0 { return true }
 
         let dist = candidate.distance(from: previous)
         let accuracyAllowance = max(candidate.horizontalAccuracy, 20) + max(previous.horizontalAccuracy, 20)
-        // Physical upper bound: 65 m/s (~234 km/h) plus accuracy uncertainty
-        let maxPlausible = 65.0 * dt + accuracyAllowance
+        let maxPlausible = maxSpeedMetersPerSecond * dt + accuracyAllowance
         return dist <= maxPlausible
     }
 }
