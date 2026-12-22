@@ -383,7 +383,7 @@ final class BandLink: NSObject, ObservableObject {
             }
             return
         }
-        start(target, .send(commands))
+        start(target, purpose: .send(commands))
     }
 
     /// Safely tears down any stuck session/transaction and restarts Stay Connected if enabled.
