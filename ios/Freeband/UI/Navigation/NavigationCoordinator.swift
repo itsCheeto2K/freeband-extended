@@ -134,19 +134,35 @@ final class NavigationCoordinator: ObservableObject {
         var retryCount: Int
     }
 
+    enum ReroutingState: String {
+        case navigating = "NAVIGATING"
+        case offRouteConfirmed = "OFF_ROUTE_CONFIRMED"
+        case rerouting = "REROUTING"
+        case routeCommitted = "ROUTE_COMMITTED"
+        case reacquiringPosition = "REACQUIRING_POSITION"
+    }
+
+    @Published private(set) var reroutingState: ReroutingState = .navigating
+
     private var routeTask: Task<Void, Never>?
     private var etaPrefetchTask: Task<Void, Never>?
     private var rerouteTask: Task<Void, Never>?
     private var activeDirections: MKDirections?
+    private var rerouteDirections: MKDirections?
     private var etaDirections: [MKDirections] = []
     private var lastAlertKey: String?
     private var offRouteCount = 0
     private var offRouteStartTime: Date?
+    private var rerouteEpisodeID = 0
+    private var emittedOffRouteEpisodes: Set<Int> = []
+    private var rerouteStabilizeUntil: Date?
+    private var lastValidGPSLocation: CLLocation?
     private var activeGeometryIndex: RouteGeometryIndex?
     private var stepAnchors: [StepAnchor] = []
     private var lastMatchTimestamp: Date?
     private var pendingWatchAlert: PendingWatchAlert?
     private var hasActiveDispatch = false
+    var pendingAlertCount: Int { pendingWatchAlert == nil ? 0 : 1 }
 
     private static let savedTripsKey = "freeband.nav.savedTrips"
     private static let maxPendingRetries = 3
@@ -531,6 +547,7 @@ final class NavigationCoordinator: ObservableObject {
             diagnostics.record("GPS_REJECT", AlertSuppressionReason.invalidLocation.rawValue)
             return
         }
+        lastValidGPSLocation = userLocation
 
         // 1. Route-constrained map matching (preserves raw GPS in LocationManager; never overwrites raw)
         let elapsed = lastMatchTimestamp.map { userLocation.timestamp.timeIntervalSince($0) }
@@ -646,7 +663,14 @@ final class NavigationCoordinator: ObservableObject {
             }
         }
 
-        // 4. Confidence-aware independent off-route detection (raw GPS cross-track + accuracy + course + sustained time)
+        // 4. Confidence-aware independent off-route detection (skipped while rerouting or stabilizing)
+        let inStabilization = rerouteStabilizeUntil.map { Date() < $0 } ?? false
+        if reroutingState == .reacquiringPosition,
+           (lastMatchConfidence == .high || lastMatchConfidence == .medium) {
+            reroutingState = .navigating
+            diagnostics.record("REACQUIRED", "rev=\(alertEngine.routeRevisionID) conf=\(lastMatchConfidence.rawValue)")
+        }
+
         let rawCrossTrack = matchResult?.crossTrackDistance ?? Self.minimumSegmentDistance(from: userLocation.coordinate, to: route.polyline)
         let baseLimit: CLLocationDistance = (transportMode == .walking) ? 35 : 50
         let offRouteLimit = max(baseLimit, userLocation.horizontalAccuracy * 1.4)
@@ -660,7 +684,7 @@ final class NavigationCoordinator: ObservableObject {
             return abs(RouteGeometryIndex.shortestAngleDelta(from: userLocation.course, to: segBearing)) > 65
         }()
 
-        if rawCrossTrack > offRouteLimit && !(isStationary && rawCrossTrack < offRouteLimit * 1.5) {
+        if !isRerouting && !inStabilization && rawCrossTrack > offRouteLimit && !(isStationary && rawCrossTrack < offRouteLimit * 1.5) {
             offRouteCount += 1
             if offRouteStartTime == nil { offRouteStartTime = userLocation.timestamp }
             let sustained = userLocation.timestamp.timeIntervalSince(offRouteStartTime ?? userLocation.timestamp)
@@ -668,10 +692,11 @@ final class NavigationCoordinator: ObservableObject {
 
             let shouldReroute = (offRouteCount >= 3 && sustained >= 4.0) ||
                 (courseDiverged && offRouteCount >= 2 && sustained >= 3.0 && rawCrossTrack > offRouteLimit * 1.2)
-            if shouldReroute && !isRerouting {
+            if shouldReroute {
+                reroutingState = .offRouteConfirmed
                 triggerReroute(from: userLocation, band: band, model: model)
             }
-        } else {
+        } else if !isRerouting && !inStabilization {
             offRouteCount = 0
             offRouteStartTime = nil
         }
@@ -761,6 +786,8 @@ final class NavigationCoordinator: ObservableObject {
         etaDirections.forEach { $0.cancel() }
         etaDirections = []
         rerouteTask?.cancel()
+        rerouteDirections?.cancel()
+        rerouteDirections = nil
         routeRequestGeneration += 1
         activeRoute = nil
         activeGeometryIndex = nil
@@ -777,8 +804,12 @@ final class NavigationCoordinator: ObservableObject {
         remainingDistance = 0
         remainingTime = 0
         isRerouting = false
+        reroutingState = .navigating
         offRouteCount = 0
         offRouteStartTime = nil
+        rerouteStabilizeUntil = nil
+        emittedOffRouteEpisodes.removeAll()
+        lastValidGPSLocation = nil
         lastAlertKey = nil
         hasActiveDispatch = false
         watchNotificationStatus = nil
@@ -817,7 +848,11 @@ final class NavigationCoordinator: ObservableObject {
 
     private func beginSession(with route: MKRoute, band: Band?, model: AppModel) {
         alertEngine.startNewSession()
-        configureActiveRoute(route)
+        rerouteEpisodeID = 0
+        emittedOffRouteEpisodes.removeAll()
+        rerouteStabilizeUntil = nil
+        reroutingState = .navigating
+        configureActiveRoute(route, reacquireFrom: nil)
         isRerouting = false
         lastAlertKey = nil
         pendingWatchAlert = nil
@@ -833,7 +868,7 @@ final class NavigationCoordinator: ObservableObject {
         sendWatchAlert(candidate: nil, key: startMsg.key, title: startMsg.title, body: startMsg.body, band: band, model: model)
     }
 
-    private func configureActiveRoute(_ route: MKRoute) {
+    private func configureActiveRoute(_ route: MKRoute, reacquireFrom latestGPS: CLLocation?) {
         activeRoute = route
         let index = RouteGeometryIndex(polyline: route.polyline)
         activeGeometryIndex = index
@@ -843,6 +878,7 @@ final class NavigationCoordinator: ObservableObject {
         lastMatchConfidence = .low
         displayedUserCoordinate = nil
         offRouteCount = 0
+        offRouteStartTime = nil
         remainingDistance = route.distance
         remainingTime = route.expectedTravelTime
 
@@ -868,10 +904,45 @@ final class NavigationCoordinator: ObservableObject {
 
         if anchors.count > 1, Self.isDepartureStep(anchors[0].step.instructions) {
             currentStepIndex = 1
-            distanceToNextTurn = anchors[1].triggerAlongRoute
         } else {
             currentStepIndex = 0
-            distanceToNextTurn = anchors.first?.triggerAlongRoute ?? route.distance
+        }
+
+        // Post-reroute position reacquisition on the newly committed route
+        if let gps = latestGPS, let match = index.match(location: gps, previousDistanceAlongRoute: nil, elapsedSeconds: nil) {
+            lastMatchTimestamp = gps.timestamp
+            lastMatchConfidence = match.confidence
+            lastCrossTrackDistance = match.crossTrackDistance
+            if match.confidence == .high || match.confidence == .medium {
+                displayedUserCoordinate = match.matchedCoordinate
+                distanceAlongActiveRoute = match.distanceAlongRoute
+                reroutingState = .navigating
+                while currentStepIndex + 1 < anchors.count {
+                    let anchor = anchors[currentStepIndex]
+                    let nextAnchor = anchors[currentStepIndex + 1]
+                    let gap = max(0, nextAnchor.triggerAlongRoute - anchor.triggerAlongRoute)
+                    let adaptivePass = min(Self.maxManeuverPassMeters, max(3.0, gap * 0.45))
+                    if match.distanceAlongRoute >= anchor.triggerAlongRoute + adaptivePass {
+                        alertEngine.markManeuverCompleted(stepIndex: currentStepIndex)
+                        currentStepIndex += 1
+                    } else {
+                        break
+                    }
+                }
+            } else {
+                displayedUserCoordinate = gps.coordinate
+                reroutingState = .reacquiringPosition
+            }
+            let totalLen = max(index.totalLengthMeters, 1)
+            let remAlong = max(0, totalLen - distanceAlongActiveRoute)
+            remainingDistance = remAlong
+            remainingTime = route.expectedTravelTime * min(remAlong / totalLen, 1.0)
+        }
+
+        if anchors.indices.contains(currentStepIndex) {
+            distanceToNextTurn = max(0, anchors[currentStepIndex].triggerAlongRoute - distanceAlongActiveRoute)
+        } else {
+            distanceToNextTurn = route.distance
         }
     }
 
@@ -881,41 +952,82 @@ final class NavigationCoordinator: ObservableObject {
     }
 
     private func triggerReroute(from userLocation: CLLocation, band: Band?, model: AppModel) {
-        guard let dest = destination else { return }
-        isRerouting = true
-        pendingWatchAlert = nil
-        sendWatchAlert(
-            candidate: nil,
-            key: "offroute-\(Int(Date().timeIntervalSince1970 / 30))",
-            title: "Đi sai đường",
-            body: "🔄 Đang tính lại tuyến đường...",
-            band: band,
-            model: model
-        )
+        guard mode == .activeNavigation, !isRerouting, let dest = destination else { return }
+        let originLoc = lastValidGPSLocation ?? userLocation
+        guard CLLocationCoordinate2DIsValid(originLoc.coordinate) else { return }
 
         rerouteTask?.cancel()
-        let request = makeRequest(origin: userLocation.coordinate, destination: dest.coordinate, mode: transportMode, alternates: false)
+        rerouteDirections?.cancel()
+        rerouteEpisodeID += 1
+        let episode = rerouteEpisodeID
+        isRerouting = true
+        reroutingState = .rerouting
+        pendingWatchAlert = nil
+
+        diagnostics.record(
+            "REROUTE_START",
+            "ep=\(episode) origin=\(String(format: "%.5f,%.5f", originLoc.coordinate.latitude, originLoc.coordinate.longitude)) acc=\(Int(originLoc.horizontalAccuracy))m"
+        )
+
+        if !emittedOffRouteEpisodes.contains(episode) {
+            emittedOffRouteEpisodes.insert(episode)
+            sendWatchAlert(
+                candidate: nil,
+                key: "offroute-ep-\(episode)",
+                title: "Đi sai đường",
+                body: "🔄 Đang tính lại tuyến đường...",
+                band: band,
+                model: model
+            )
+        }
+
+        let request = makeRequest(origin: originLoc.coordinate, destination: dest.coordinate, mode: transportMode, alternates: false)
+        let directions = MKDirections(request: request)
+        rerouteDirections = directions
+
         rerouteTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let response = try await MKDirections(request: request).calculate()
-                guard !Task.isCancelled else { return }
+                let response = try await directions.calculate()
+                guard !Task.isCancelled,
+                      self.mode == .activeNavigation,
+                      episode == self.rerouteEpisodeID else {
+                    return
+                }
                 self.isRerouting = false
+                self.rerouteDirections = nil
                 if let newRoute = response.routes.first {
+                    let oldRev = self.alertEngine.routeRevisionID
                     self.alertEngine.resetForReroute()
                     self.pendingWatchAlert = nil
-                    self.configureActiveRoute(newRoute)
+                    self.reroutingState = .routeCommitted
+                    self.rerouteStabilizeUntil = Date().addingTimeInterval(3.5)
+                    let commitGPS = self.lastValidGPSLocation ?? originLoc
+                    self.configureActiveRoute(newRoute, reacquireFrom: commitGPS)
+                    self.diagnostics.record(
+                        "REROUTE_COMMIT",
+                        "ep=\(episode) oldRev=\(oldRev) newRev=\(self.alertEngine.routeRevisionID) state=\(self.reroutingState.rawValue) step=\(self.currentStepIndex)"
+                    )
                     let rerouteMsg = WatchNotificationFormatter.formatEvent(
-                        key: "rerouted-\(self.alertEngine.routeRevisionID)",
+                        key: "rerouted-ep-\(episode)-rev-\(self.alertEngine.routeRevisionID)",
                         line1: Self.formatDuration(newRoute.expectedTravelTime),
                         line2: "🔄 Lộ trình mới",
                         line3: Self.formatDistance(newRoute.distance)
                     )
                     self.sendWatchAlert(candidate: nil, key: rerouteMsg.key, title: rerouteMsg.title, body: rerouteMsg.body, band: band, model: model)
+                } else {
+                    self.reroutingState = .navigating
+                    self.offRouteCount = 0
+                    self.offRouteStartTime = nil
                 }
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, episode == self.rerouteEpisodeID else { return }
                 self.isRerouting = false
+                self.rerouteDirections = nil
+                self.reroutingState = .navigating
+                self.offRouteCount = 0
+                self.offRouteStartTime = nil
+                self.diagnostics.record("REROUTE_FAILED", "ep=\(episode) err=\(error.localizedDescription)")
             }
         }
     }

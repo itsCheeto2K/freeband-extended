@@ -124,10 +124,12 @@ final class AppModel: ObservableObject {
 
     private var notificationID: UInt32 = UInt32(Date().timeIntervalSince1970) % 100_000
 
-    /// Shows a notification on the band.
+    /// Shows a notification on the band (reusing live Stay Connected channel when authenticated).
     func notify(_ band: Band, title: String, body: String) {
+        guard let target = target(for: band) else { return }
         notificationID &+= 1
-        start(band, .send([MiAuth.notificationCommand(id: notificationID, appName: "Freeband", title: title, body: body)]))
+        let cmd = MiAuth.notificationCommand(id: notificationID, appName: "Freeband", title: title, body: body)
+        link.sendCommands(target, commands: [cmd])
     }
 
     /// Starts or stops the band vibrating so it can be found; nothing for a band that ignores it.

@@ -51,7 +51,8 @@ struct SettingsView: View {
 
                 section("Điều hướng") {
                     ListCard {
-                        link(.navigationAlerts, "Thông báo điều hướng", value: arrowStyleLabel, icon: "location.north.circle", last: true)
+                        link(.navigationAlerts, "Thông báo điều hướng", value: arrowStyleLabel, icon: "location.north.circle")
+                        link(.connectionDiagnostics, "Kết nối đồng hồ", value: model.link.transportState.rawValue, icon: "applewatch.radiowaves.left.and.right", last: true)
                     }
                 }
 

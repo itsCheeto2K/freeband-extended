@@ -175,6 +175,38 @@ MainActor.assumeIsolated {
     let prevStepState = engine.state(for: 0)
     _ = WatchNotificationFormatter.formatPreviewOrTest(maneuver: .right, style: .decorative)
     check(engine.state(for: 0) == prevStepState, "Preview/test formatting must not touch production alert state")
+
+    // 7. Sprint 3.0.3 Rerouting episode isolation, reacquisition, and post-reroute maneuver resumption
+    engine.startNewSession()
+    _ = engine.evaluateTurn(stepIndex: 1, rawInstruction: "Turn left onto Võ Văn Tần", distanceMeters: 40, speedMetersPerSecond: 9)
+    let firstTurn = engine.evaluateTurn(stepIndex: 1, rawInstruction: "Turn left onto Võ Văn Tần", distanceMeters: 40, speedMetersPerSecond: 9)
+    check(firstTurn.candidate != nil, "Pre-reroute turn candidate must be generated")
+    engine.confirmDispatched(firstTurn.candidate!)
+
+    // Simulate reroute commit: revision increments, old step states cleared, new route index reacquires moving GPS
+    let oldRev = engine.routeRevisionID
+    engine.resetForReroute()
+    check(engine.routeRevisionID == oldRev + 1, "Reroute must increment routeRevisionID")
+    check(engine.state(for: 1) == .pending, "Post-reroute maneuver state must reset to .pending")
+
+    var newRouteCoords = [
+        CLLocationCoordinate2D(latitude: 10.7720, longitude: 106.6900),
+        CLLocationCoordinate2D(latitude: 10.7720, longitude: 106.6960)
+    ]
+    let newIndex = RouteGeometryIndex(polyline: MKPolyline(coordinates: &newRouteCoords, count: newRouteCoords.count))
+    let movingGPS = makeLoc(lat: 10.7720, longitude: 106.6915, acc: 10, speed: 10, course: 90, courseAcc: 10, ts: 2005)
+    let reacquired = newIndex.match(location: movingGPS, previousDistanceAlongRoute: nil, elapsedSeconds: nil)
+    check(reacquired != nil && reacquired!.distanceAlongRoute > 100 && reacquired!.confidence == .high,
+          "Post-reroute reacquisition must initialize progress > 0 at current GPS position")
+
+    // First maneuver on replacement route must fire cleanly
+    let postRerouteTurn = engine.evaluateTurn(stepIndex: 1, rawInstruction: "Turn right onto Cách Mạng Tháng 8", distanceMeters: 45, speedMetersPerSecond: 10)
+    check(postRerouteTurn.candidate != nil && postRerouteTurn.candidate!.routeRevisionID == oldRev + 1,
+          "First maneuver on new route revision must fire cleanly")
+
+    // Stale candidate from old revision must not confirm on new revision
+    engine.confirmDispatched(firstTurn.candidate!)
+    check(engine.state(for: 1) == .pending, "Stale candidate from old revision must not mutate new revision state")
 }
 
 print("PASS: \(passedCount) production Swift navigation assertions passed.")

@@ -192,12 +192,27 @@ final class BandLink: NSObject, ObservableObject {
     /// Waits before the held session opens again after a failure; the last one repeats.
     static let holdRetryDelays: [TimeInterval] = [10, 30, 60, 120, 300]
 
+    enum BLETransportState: String {
+        case disconnected = "DISCONNECTED"
+        case connecting = "CONNECTING"
+        case discovering = "DISCOVERING"
+        case authenticating = "AUTHENTICATING"
+        case ready = "READY"
+        case transactionActive = "TRANSACTION_ACTIVE"
+        case recovering = "RECOVERING"
+        case failed = "FAILED"
+    }
+
     /// The state of the session the user started; a held session leaves it alone.
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var holdState = HoldState.off
     @Published private(set) var bandID: UUID?
     @Published private(set) var stats: MiAuth.LiveStats?
     @Published private(set) var battery: Int?
+    @Published private(set) var activeTransactionID: Int?
+    @Published private(set) var transactionStartedAt: Date?
+    @Published private(set) var lastDispatchSuccessAt: Date?
+    @Published private(set) var lastErrorReason: String?
     /// Not a published property of the link: as one, every line redrew every screen that
     /// watches the link, and Today recomputes its insights and tiles when it redraws.
     let log = BandLog()
@@ -252,6 +267,7 @@ final class BandLink: NSObject, ObservableObject {
     private var buffer: [UInt8] = []
     /// Values waiting for the peripheral to accept writes without response, each with its characteristic.
     private var writeQueue: [(value: Data, characteristic: CBCharacteristic)] = []
+    private var nextTransactionID = 0
     private var seq: UInt8 = 0
 
     /// The channel this connection speaks: V2 (005E/005F) or the older V1 (0051/0052/0053).
@@ -305,6 +321,90 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     // MARK: control
+
+    var transportState: BLETransportState {
+        if bluetooth != .poweredOn { return .disconnected }
+        if activeTransactionID != nil { return .transactionActive }
+        if case .failed = phase { return .failed }
+        if purpose == .hold {
+            if active && authed && peripheral?.state == .connected { return .ready }
+            if active {
+                switch stage {
+                case .searching, .connecting: return .connecting
+                case .authenticating: return .authenticating
+                default: return .discovering
+                }
+            }
+            if holdState == .connecting { return .recovering }
+            return .disconnected
+        }
+        switch phase {
+        case .idle, .done, .partial: return .disconnected
+        case .searching, .connecting: return .connecting
+        case .authenticating: return .authenticating
+        case .reading, .live: return .transactionActive
+        case .failed: return .failed
+        }
+    }
+
+    /// Sends commands directly over an already-authenticated `.hold` connection when available,
+    /// avoiding destructive disconnect/reconnect cycles. Falls back to a normal `.send` session otherwise.
+    func sendCommands(_ target: BandTarget, commands: [Data]) {
+        guard !commands.isEmpty else { return }
+        if active, purpose == .hold, authed, peripheral?.state == .connected, activeTransactionID == nil {
+            nextTransactionID += 1
+            let txID = nextTransactionID
+            activeTransactionID = txID
+            transactionStartedAt = Date()
+            lastErrorReason = nil
+            phase = .reading
+            note("hold-tx #\(txID): sending \(commands.count) command(s) on live channel")
+            for command in commands {
+                sendCommand(command, encrypted: true)
+            }
+            let thisRun = run
+            // Release transaction after BLE frame flush without tearing down the held session
+            after(0.45, thisRun) { [weak self] in
+                guard let self, self.activeTransactionID == txID else { return }
+                self.activeTransactionID = nil
+                self.transactionStartedAt = nil
+                self.lastDispatchSuccessAt = Date()
+                self.phase = .done
+                self.note("hold-tx #\(txID): completed")
+            }
+            // Bounded safety timeout if run counter changed or callback stalled
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+                guard let self, self.activeTransactionID == txID else { return }
+                self.activeTransactionID = nil
+                self.transactionStartedAt = nil
+                self.lastErrorReason = "Transaction timeout"
+                self.phase = .failed("Transaction timeout")
+                self.note("hold-tx #\(txID): timeout recovery")
+            }
+            return
+        }
+        start(target, .send(commands))
+    }
+
+    /// Safely tears down any stuck session/transaction and restarts Stay Connected if enabled.
+    func forceReconnectHold() {
+        note("manual reconnect requested")
+        activeTransactionID = nil
+        transactionStartedAt = nil
+        lastErrorReason = nil
+        holdFailures = 0
+        if active {
+            release()
+            run += 1
+        }
+        phase = .idle
+        if let target = holdTarget {
+            holdState = .connecting
+            begin(target, .hold, delay: 0.6)
+        } else {
+            holdState = .off
+        }
+    }
 
     /// Starts a session. A held session gives way (it comes back when this one ends).
     func start(_ target: BandTarget, purpose: Purpose) {
@@ -611,10 +711,19 @@ final class BandLink: NSObject, ObservableObject {
         }
         if case .send(let commands) = purpose {
             stage = .reading
-            note("auth ok → sending \(commands.count) command(s)")
+            nextTransactionID += 1
+            let txID = nextTransactionID
+            activeTransactionID = txID
+            transactionStartedAt = Date()
+            lastErrorReason = nil
+            note("auth ok → sending \(commands.count) command(s) (tx #\(txID))")
             for command in commands { sendCommand(command, encrypted: true) }
             let thisRun = run
-            after(2.0, thisRun) { [weak self] in self?.finish() }
+            after(1.5, thisRun) { [weak self] in
+                guard let self, self.activeTransactionID == txID else { return }
+                self.lastDispatchSuccessAt = Date()
+                self.finish()
+            }
             return
         }
         stage = purpose == .live ? .live : .reading
@@ -980,6 +1089,9 @@ final class BandLink: NSObject, ObservableObject {
     private func fail(_ error: LinkError) {
         guard active else { return }
         note("error: \(error.code)")
+        activeTransactionID = nil
+        transactionStartedAt = nil
+        lastErrorReason = error.message
         if purpose == .hold {
             holdFailed(error)
             return
@@ -1000,6 +1112,8 @@ final class BandLink: NSObject, ObservableObject {
     /// Hands the channel back to Mi Fitness.
     private func release() {
         active = false
+        activeTransactionID = nil
+        transactionStartedAt = nil
         pendingStart = nil
         writeQueue = []
         if central.isScanning { central.stopScan() }

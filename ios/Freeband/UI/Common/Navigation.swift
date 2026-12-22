@@ -22,6 +22,7 @@ enum Route: Hashable {
     case webhooks
     case shortcuts
     case navigationAlerts
+    case connectionDiagnostics
     case diagnostics
     case about
 }
@@ -115,6 +116,7 @@ private struct RouteView: View {
         case .webhooks: WebhooksView()
         case .shortcuts: ShortcutsView()
         case .navigationAlerts: NavigationAlertSettingsView()
+        case .connectionDiagnostics: ConnectionDiagnosticsView()
         case .diagnostics: DiagnosticsView()
         case .about: AboutView()
         case .aboutBand(let id): AboutBandView(bandID: id)
