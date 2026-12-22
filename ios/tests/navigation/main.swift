@@ -92,6 +92,7 @@ check(LocationJumpValidator.isPlausible(candidate: recoveredLoc, previous: baseL
 
 // 5. WatchNavigationAlertEngine & WatchNotificationFormatter (MainActor)
 MainActor.assumeIsolated {
+    UserDefaults.standard.removeObject(forKey: NavigationArrowStyle.storageKey)
     let engine = WatchNavigationAlertEngine()
     engine.estimatedLatencySeconds = 0
     engine.verbosity = .standard // [200, 50]
@@ -100,7 +101,7 @@ MainActor.assumeIsolated {
     // First sample already inside 50m -> triggers near alert (50m) and consumes 200m
     let r1 = engine.evaluateTurn(stepIndex: 1, rawInstruction: "Turn right onto Huỳnh Văn Bánh", distanceMeters: 45, speedMetersPerSecond: 8)
     check(r1.candidate != nil && r1.candidate!.milestoneMeters == 50, "Sample inside 50m must trigger near milestone")
-    check(r1.candidate!.message.body.contains("➡️ Rẽ phải"), "Verified arrow emoji must be preserved")
+    check(r1.candidate!.message.body.contains("→ Rẽ phải"), "Default Unicode right arrow must be preserved")
     check(r1.candidate!.message.body.contains("Huỳnh Văn Bánh"), "Street name must be preserved")
 
     // Before confirmDispatched (e.g. BLE_BUSY), same milestone remains eligible
