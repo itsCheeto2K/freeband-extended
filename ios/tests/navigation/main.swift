@@ -194,7 +194,7 @@ MainActor.assumeIsolated {
         CLLocationCoordinate2D(latitude: 10.7720, longitude: 106.6960)
     ]
     let newIndex = RouteGeometryIndex(polyline: MKPolyline(coordinates: &newRouteCoords, count: newRouteCoords.count))
-    let movingGPS = makeLoc(lat: 10.7720, longitude: 106.6915, acc: 10, speed: 10, course: 90, courseAcc: 10, ts: 2005)
+    let movingGPS = makeLoc(lat: 10.7720, lon: 106.6915, acc: 10, speed: 10, course: 90, courseAcc: 10, ts: 2005)
     let reacquired = newIndex.match(location: movingGPS, previousDistanceAlongRoute: nil, elapsedSeconds: nil)
     check(reacquired != nil && reacquired!.distanceAlongRoute > 100 && reacquired!.confidence == .high,
           "Post-reroute reacquisition must initialize progress > 0 at current GPS position")
