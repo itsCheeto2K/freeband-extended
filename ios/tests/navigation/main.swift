@@ -333,6 +333,45 @@ MainActor.assumeIsolated {
     check(WatchNotificationPriority.immediateManeuver < .compoundManeuver, "Immediate > Compound")
     check(WatchNotificationPriority.compoundManeuver < .earlyManeuver, "Compound > Early")
     check(WatchNotificationPriority.earlyManeuver < .routeContinuation, "Early > Continuation")
+
+    // 11. Sprint 3.0.5 Idempotent preference migration & GPS Route Simulator engine
+    UserDefaults.standard.removeObject(forKey: NavigationArrowRegistry.migrationCompletedKey)
+    UserDefaults.standard.set(NavigationArrowStyle.unicode.rawValue, forKey: NavigationArrowStyle.storageKey)
+    let seedOverrides: [String: ManeuverGlyphConfiguration] = [
+        NavigationManeuverKind.uTurnLeft.rawValue: ManeuverGlyphConfiguration(mode: .customSymbol, customSymbol: "🔙")
+    ]
+    NavigationArrowRegistry.saveOverrides(seedOverrides)
+    let migrated = NavigationArrowRegistry.migrateLegacyGlobalStyleIfNeeded()
+    check(migrated[NavigationManeuverKind.uTurnLeft.rawValue]?.customSymbol == "🔙", "Migration must preserve existing override")
+    check(migrated[NavigationManeuverKind.right.rawValue]?.mode == .unicode, "Migration must materialize legacy .unicode style")
+    check(UserDefaults.standard.string(forKey: NavigationArrowStyle.storageKey) == NavigationArrowStyle.unicode.rawValue, "Legacy key must be preserved")
+    // Second call must be idempotent
+    let migratedAgain = NavigationArrowRegistry.migrateLegacyGlobalStyleIfNeeded()
+    check(migratedAgain == migrated, "Migration must be idempotent")
+    UserDefaults.standard.removeObject(forKey: NavigationArrowRegistry.migrationCompletedKey)
+    UserDefaults.standard.removeObject(forKey: NavigationArrowRegistry.overridesStorageKey)
+
+    // RouteSimulatorEngine progression + lateral offset check
+    var simCoords = [
+        CLLocationCoordinate2D(latitude: 10.7700, longitude: 106.6900),
+        CLLocationCoordinate2D(latitude: 10.7700, longitude: 106.7000)
+    ]
+    let simGeom = RouteGeometryIndex(polyline: MKPolyline(coordinates: &simCoords, count: simCoords.count))
+    var simEngine = RouteSimulatorEngine(geometry: simGeom, distanceAlongRoute: 0)
+    let simTick1 = simEngine.advance(speedMetersPerSecond: 10, dt: 5, lateralOffsetMeters: 0)
+    check(simTick1 != nil && abs(simEngine.distanceAlongRoute - 50) < 0.5, "Simulator must advance 50m in 5s at 10m/s")
+    let simOffRoute = simEngine.advance(speedMetersPerSecond: 10, dt: 1, lateralOffsetMeters: 80)
+    let offMatch = simGeom.match(location: simOffRoute!, previousDistanceAlongRoute: 50, elapsedSeconds: 1)
+    check(offMatch != nil && offMatch!.crossTrackDistance > 70, "Simulator 80m offset must produce > 70m cross-track")
+
+    // Exact effective trigger distance audit: 200m + min(10*3, 150) = 230m (no premature trigger at 250m)
+    engine.startNewSession()
+    engine.estimatedLatencySeconds = 3.0
+    engine.verbosity = .standard
+    let at250 = engine.evaluateTurn(stepIndex: 1, rawInstruction: "Turn right onto Lê Lợi", distanceMeters: 250, speedMetersPerSecond: 10)
+    check(at250.candidate == nil, "200m milestone with 30m lead (230m trigger) must NOT fire prematurely at 250m")
+    let at225 = engine.evaluateTurn(stepIndex: 1, rawInstruction: "Turn right onto Lê Lợi", distanceMeters: 225, speedMetersPerSecond: 10)
+    check(at225.candidate != nil && at225.candidate!.milestoneMeters == 200, "200m milestone must fire at 225m <= 230m")
 }
 
 print("PASS: \(passedCount) production Swift navigation assertions passed.")

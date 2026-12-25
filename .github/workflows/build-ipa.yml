@@ -21,6 +21,7 @@ jobs:
           swiftc \
             ios/Freeband/UI/Navigation/NavigationArrowStyle.swift \
             ios/Freeband/UI/Navigation/RouteMapMatcher.swift \
+            ios/Freeband/UI/Navigation/NavigationRouteSimulator.swift \
             ios/Freeband/UI/Navigation/NavigationDiagnosticsLogger.swift \
             ios/Freeband/UI/Navigation/WatchNavigationAlertEngine.swift \
             ios/tests/navigation/main.swift \

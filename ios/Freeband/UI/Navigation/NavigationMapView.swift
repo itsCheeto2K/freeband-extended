@@ -18,6 +18,7 @@ struct NavigationMapView: View {
     @StateObject private var preferences = MapPreferences()
     @StateObject private var placeVM = PlaceDetailViewModel()
     @StateObject private var nav = NavigationCoordinator()
+    @StateObject private var simulator = NavigationRouteSimulator()
 
     @State private var position: MapCameraPosition = .automatic
     @State private var selectedMapFeature: MapFeature?
@@ -106,7 +107,7 @@ struct NavigationMapView: View {
                 }
 
                 // Custom Google Maps-style blue dot + heading cone (route-matched in active navigation when confident)
-                if let userLoc = location.lastLocation,
+                if let userLoc = (nav.mode == .activeNavigation && simulator.isRunning ? simulator.lastSimulatedLocation : nil) ?? location.lastLocation,
                    location.locationState != .permissionDenied,
                    location.locationState != .unavailable {
                     let markerCoord = (nav.mode == .activeNavigation ? nav.displayedUserCoordinate : nil) ?? userLoc.coordinate
@@ -383,11 +384,16 @@ struct NavigationMapView: View {
             if nav.mode == .activeNavigation || nav.mode == .arrived {
                 ActiveNavigationView(coordinator: nav) {
                     withAnimation(overlayAnimation) {
+                        simulator.stop()
                         nav.stopNavigation()
                         closePlaceDetail()
                     }
                 }
                 .transition(.opacity)
+
+                if nav.mode == .activeNavigation {
+                    simulatorControlsOverlay
+                }
             }
         }
         .animation(overlayAnimation, value: nav.mode)
@@ -395,9 +401,16 @@ struct NavigationMapView: View {
         .onChange(of: nav.mode) { _, newMode in
             router.hidesTabBar = (newMode != .exploring)
             location.setActiveNavigation(newMode == .activeNavigation, transportMode: nav.transportMode)
-            if newMode == .activeNavigation, let loc = location.lastLocation {
+            if newMode != .activeNavigation {
+                simulator.stop()
+            } else if let loc = location.lastLocation {
                 isFollowingUser = true
                 moveCameraToUser(loc, distance: 700)
+            }
+        }
+        .onChange(of: nav.activeRoute) { _, newRoute in
+            if simulator.isRunning, let newRoute {
+                simulator.syncRoute(newRoute)
             }
         }
         .onChange(of: nav.routeOptions.count) { _, _ in
@@ -603,6 +616,7 @@ struct NavigationMapView: View {
         .onChange(of: location.lastLocation) { _, newLocation in
             guard let newLocation else { return }
             if nav.mode == .activeNavigation {
+                guard !simulator.isRunning else { return }
                 nav.updateProgress(with: newLocation, band: activeBand, model: model)
                 if isFollowingUser {
                     moveCameraToUser(newLocation, distance: 650)
@@ -660,6 +674,85 @@ struct NavigationMapView: View {
     }
 
     // MARK: - Subviews
+
+    private var simulatorControlsOverlay: some View {
+        VStack {
+            Spacer()
+            HStack(spacing: 8) {
+                if simulator.isRunning {
+                    Button {
+                        simulator.speedMultiplier = simulator.speedMultiplier == 1 ? 2 : (simulator.speedMultiplier == 2 ? 4 : 1)
+                    } label: {
+                        Text("\(Int(simulator.speedMultiplier))x")
+                            .font(.system(size: 12, weight: .bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(MapSearchTheme.surface))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        simulator.injectAlleyNoise()
+                    } label: {
+                        Text("Nhiễu 15m")
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(MapSearchTheme.surface))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        simulator.injectOffRouteDeviation()
+                    } label: {
+                        Text("Lệch 80m")
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(Color.orange.opacity(0.9)))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        simulator.stop()
+                    } label: {
+                        Text("Dừng Sim")
+                            .font(.system(size: 12, weight: .bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(Color.red.opacity(0.85)))
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Spacer()
+                    Button {
+                        if let route = nav.activeRoute {
+                            isFollowingUser = true
+                            simulator.start(route: route) { simLoc in
+                                nav.updateProgress(with: simLoc, band: activeBand, model: model)
+                                location.headingManager.updateGPSCourse(simLoc, isActiveNavigation: true)
+                                if isFollowingUser {
+                                    moveCameraToUser(simLoc, distance: 650)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("Giả lập (Test tại nhà)", systemImage: "play.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(MapSearchTheme.surface))
+                            .shadow(color: MapSearchTheme.shadow, radius: 5, x: 0, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .foregroundStyle(MapSearchTheme.chipText)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 126)
+        }
+    }
 
     private var searchThisAreaButton: some View {
         Button {

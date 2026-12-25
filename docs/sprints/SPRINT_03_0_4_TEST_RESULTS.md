@@ -11,7 +11,8 @@
   - Compound maneuvers (`5m`, `10m`, `20m`, `30m`, `50m`, `100m` gaps) at `10 m/s` (`T_next <= 8s`) and invalid speed (`55m` distance fallback).
   - Non-consumption of previewed second maneuver (`state(for: 2) == .pending`).
   - Deterministic priority ordering (`immediateManeuver < compoundManeuver < earlyManeuver < routeContinuation`).
-- **CI Execution Status:** Triggered on final commit push; check GitHub Actions for final completion & IPA artifact.
+  - Exact effective trigger distance audit (`200m + 30m = 230m` does not trigger at `250m`).
+- **CI Execution Status:** Triggered in GitHub Actions `build-ipa` job alongside Sprint 3.0.5; see delivery summary for exact commit SHA, workflow run URL, and job completion status.
 
 ## 2. Physical Device Verification
 - **iPhone 11 + Xiaomi Redmi Watch 5 Active:** `PENDING` (see `SPRINT_03_0_4_MANUAL_TEST_PLAN.md`).

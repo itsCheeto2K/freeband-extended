@@ -3,8 +3,8 @@ import SwiftData
 import SwiftUI
 import UIKit
 
-/// Cài đặt → Kết nối đồng hồ:
-/// Live BLE transport, authentication, transaction lifecycle, recovery reconnect, and log export.
+/// Settings -> Navigation -> Watch Connection:
+/// English diagnostics for BLE transport, authentication, transaction lifecycle, recovery reconnect, and log export.
 struct ConnectionDiagnosticsView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var link: BandLink
@@ -21,53 +21,55 @@ struct ConnectionDiagnosticsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: FBSpace.l) {
-                SectionHeader(title: "Trạng thái BLE")
+                SectionHeader(title: "Connection Status")
                 ListCard {
                     ListRow(title: "Bluetooth", value: bluetoothLabel, accessory: .none)
                     ListRow(title: "Stay Connected", value: holdStateLabel, accessory: .none)
-                    ListRow(title: "Transport", value: link.transportState.rawValue, accessory: .none)
+                    ListRow(title: "Transport State", value: link.transportState.rawValue, accessory: .none)
+                    ListRow(title: "Authentication", value: authenticationLabel, accessory: .none)
                     ListRow(
-                        title: "Giao dịch BLE",
-                        value: link.activeTransactionID.map { "#\($0) (\(transactionDurationText))" } ?? "Không có",
+                        title: "Active Transaction",
+                        value: link.activeTransactionID.map { "#\($0) (\(transactionDurationText))" } ?? "None",
                         accessory: .none
                     )
-                    ListRow(title: "Kết quả gần nhất", value: link.lastOutcome?.label ?? link.phase.label, accessory: .none)
-                    ListRow(title: "Lỗi gần nhất", value: link.lastErrorReason ?? "Không có", accessory: .none)
+                    ListRow(title: "Last Dispatch", value: link.lastOutcome?.label ?? link.phase.label, accessory: .none)
+                    ListRow(title: "Last Error", value: link.lastErrorReason ?? "None", accessory: .none)
                     ListRow(
-                        title: "Gửi thành công lúc",
-                        value: link.lastDispatchSuccessAt?.formatted(date: .omitted, time: .standard) ?? "Chưa có",
+                        title: "Last Successful Dispatch",
+                        value: link.lastDispatchSuccessAt?.formatted(date: .omitted, time: .standard) ?? "Never",
                         accessory: .none,
                         showsDivider: false
                     )
                 }
 
-                SectionHeader(title: "Thao tác")
+                SectionHeader(title: "Actions")
                 Card(padding: FBSpace.m) {
                     VStack(alignment: .leading, spacing: 10) {
-                        Button("Gửi thông báo thử") {
+                        Button("Send Test Notification") {
                             sendTest()
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.fbPrimary(fullWidth: true))
                         .disabled(activeBand == nil || link.phase.isBusy || NavigationCoordinator.isAnySessionActive)
 
-                        Button("Kết nối lại") {
+                        Button("Reconnect Watch") {
                             link.forceReconnectHold()
-                            testStatus = "Đang khởi động lại kết nối Stay Connected..."
+                            testStatus = "Restarting Stay Connected session..."
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.fbSecondary(fullWidth: true))
 
-                        Button(copiedLogs ? "Đã sao chép nhật ký kết nối" : "Sao chép nhật ký kết nối") {
+                        Button(copiedLogs ? "Connection Logs Copied" : "Copy Connection Logs") {
                             let header = [
                                 "Bluetooth: \(bluetoothLabel)",
                                 "StayConnected: \(holdStateLabel)",
-                                "Transport: \(link.transportState.rawValue)",
+                                "TransportState: \(link.transportState.rawValue)",
+                                "Authentication: \(authenticationLabel)",
                                 "LastError: \(link.lastErrorReason ?? "none")",
                                 "---"
                             ].joined(separator: "\n")
                             UIPasteboard.general.string = header + "\n" + link.log.lines.joined(separator: "\n")
                             copiedLogs = true
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.fbSecondary(fullWidth: true))
 
                         if let testStatus {
                             Text(testStatus)
@@ -75,7 +77,13 @@ struct ConnectionDiagnosticsView: View {
                                 .foregroundStyle(.textSecondary)
                         }
 
-                        Footnote("Nhật ký không chứa khóa xác thực hay thông tin bảo mật.")
+                        if activeBand == nil {
+                            Footnote("No watch selected. Pair or select a watch in Bands first.")
+                        } else if NavigationCoordinator.isAnySessionActive {
+                            Footnote("Test notifications are disabled during active navigation.")
+                        } else {
+                            Footnote("Exported connection logs never include authentication keys or secrets.")
+                        }
                     }
                 }
             }
@@ -83,26 +91,35 @@ struct ConnectionDiagnosticsView: View {
             .padding(.bottom, FBSpace.xl)
         }
         .fbScreen()
-        .navigationTitle("Kết nối đồng hồ")
+        .navigationTitle("Watch Connection")
         .navigationBarTitleDisplayMode(.inline)
     }
 
     private var bluetoothLabel: String {
         switch link.bluetooth {
-        case .poweredOn: return "Bật"
-        case .poweredOff: return "Tắt"
-        case .unauthorized: return "Chưa cấp quyền"
-        case .unsupported: return "Không hỗ trợ"
-        case .resetting: return "Đang đặt lại"
-        default: return "Đang kiểm tra"
+        case .poweredOn: return "On"
+        case .poweredOff: return "Off"
+        case .unauthorized: return "Unauthorized"
+        case .unsupported: return "Unsupported"
+        case .resetting: return "Resetting"
+        default: return "Checking"
         }
     }
 
     private var holdStateLabel: String {
         switch link.holdState {
-        case .off: return "Tắt"
-        case .connecting: return "Đang kết nối"
-        case .connected: return "Sẵn sàng"
+        case .off: return "Off"
+        case .connecting: return "Connecting"
+        case .connected: return "Ready"
+        }
+    }
+
+    private var authenticationLabel: String {
+        switch link.transportState {
+        case .ready, .transactionActive: return "Authenticated"
+        case .authenticating: return "Authenticating"
+        case .failed: return "Failed"
+        default: return "Not Authenticated"
         }
     }
 
@@ -113,14 +130,14 @@ struct ConnectionDiagnosticsView: View {
 
     private func sendTest() {
         guard let band = activeBand else {
-            testStatus = "Chưa chọn đồng hồ."
+            testStatus = "No watch selected."
             return
         }
         guard !NavigationCoordinator.isAnySessionActive else {
-            testStatus = "Đang dẫn đường — tạm khóa gửi thử."
+            testStatus = "Disabled during active navigation."
             return
         }
-        model.notify(band, title: "Freeband", body: "Kiểm tra kết nối Redmi Watch")
-        testStatus = "Đã gửi yêu cầu qua kênh \(link.transportState.rawValue)."
+        model.notify(band, title: "Freeband", body: "Watch connection test")
+        testStatus = "Dispatched via \(link.transportState.rawValue)."
     }
 }

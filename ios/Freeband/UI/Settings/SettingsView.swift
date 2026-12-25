@@ -35,7 +35,6 @@ struct SettingsView: View {
     @Query(sort: \Band.addedAt) private var bands: [Band]
     @Query private var hooks: [Webhook]
     @AppStorage(AppearanceSetting.storageKey) private var appearance = AppearanceSetting.system.rawValue
-    @AppStorage(NavigationArrowStyle.storageKey) private var arrowStyleRaw = NavigationArrowStyle.unicode.rawValue
     @State private var share: ShareItem?
     @State private var exportError: String?
 
@@ -49,10 +48,10 @@ struct SettingsView: View {
                     link(.profile, String(localized: "Profile"), value: profileSummary, icon: "person", last: true)
                 }
 
-                section("Điều hướng") {
+                section("Navigation") {
                     ListCard {
-                        link(.navigationAlerts, "Thông báo điều hướng", value: arrowStyleLabel, icon: "location.north.circle")
-                        link(.connectionDiagnostics, "Kết nối đồng hồ", value: model.link.transportState.rawValue, icon: "applewatch.radiowaves.left.and.right", last: true)
+                        link(.navigationAlerts, "Navigation Alerts", icon: "location.north.circle")
+                        link(.connectionDiagnostics, "Watch Connection", value: model.link.transportState.rawValue, icon: "applewatch.radiowaves.left.and.right", last: true)
                     }
                 }
 
@@ -134,10 +133,6 @@ struct SettingsView: View {
             SectionHeader(title: title)
             content()
         }
-    }
-
-    private var arrowStyleLabel: String {
-        (NavigationArrowStyle(rawValue: arrowStyleRaw) ?? .unicode).title
     }
 
     private var profileSummary: String? {

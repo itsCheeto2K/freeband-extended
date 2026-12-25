@@ -62,6 +62,22 @@ enum NavigationManeuverKind: String, Codable, CaseIterable, Identifiable {
         }
     }
 
+    var englishTitle: String {
+        switch self {
+        case .straight: return "Straight"
+        case .left: return "Turn Left"
+        case .right: return "Turn Right"
+        case .slightLeft: return "Slight Left"
+        case .slightRight: return "Slight Right"
+        case .uTurnLeft: return "U-turn Left"
+        case .uTurnRight: return "U-turn Right"
+        case .roundabout: return "Roundabout Entry"
+        case .roundaboutExit: return "Roundabout Exit"
+        case .navigationStarted: return "Navigation Started"
+        case .arrival: return "Arrival"
+        }
+    }
+
     var sampleStreet: String {
         switch self {
         case .roundabout: return "Vòng xoay"
@@ -102,6 +118,39 @@ struct ManeuverGlyphConfiguration: Codable, Equatable {
 /// Centralized arrow glyph registry + hybrid per-maneuver overrides + UTF-8 helpers.
 enum NavigationArrowRegistry {
     static let overridesStorageKey = "freeband.watch.maneuverOverrides"
+    static let migrationCompletedKey = "freeband.watch.maneuverMigrationV1"
+
+    /// Idempotently migrates any legacy global style + partial overrides into explicit per-maneuver
+    /// configurations so removing the global style UI never alters existing smartwatch notifications.
+    @discardableResult
+    static func migrateLegacyGlobalStyleIfNeeded() -> [String: ManeuverGlyphConfiguration] {
+        var overrides = loadOverrides()
+        guard !UserDefaults.standard.bool(forKey: migrationCompletedKey) else {
+            return overrides
+        }
+        let legacyRaw = UserDefaults.standard.string(forKey: NavigationArrowStyle.storageKey)
+        let legacyStyle = legacyRaw.flatMap(NavigationArrowStyle.init(rawValue:)) ?? .unicode
+
+        for kind in NavigationManeuverKind.allCases {
+            if let existing = overrides[kind.rawValue], existing.mode != .auto {
+                continue
+            }
+            let effectiveMode: ManeuverGlyphOverrideMode
+            switch legacyStyle {
+            case .unicode: effectiveMode = .unicode
+            case .emoji: effectiveMode = .emoji
+            case .textOnly: effectiveMode = .textOnly
+            case .decorative:
+                let sym = symbol(for: kind, style: .decorative)
+                overrides[kind.rawValue] = ManeuverGlyphConfiguration(mode: .customSymbol, customSymbol: sym)
+                continue
+            }
+            overrides[kind.rawValue] = ManeuverGlyphConfiguration(mode: effectiveMode, customSymbol: nil)
+        }
+        saveOverrides(overrides)
+        UserDefaults.standard.set(true, forKey: migrationCompletedKey)
+        return overrides
+    }
 
     static func loadOverrides() -> [String: ManeuverGlyphConfiguration] {
         guard let data = UserDefaults.standard.data(forKey: overridesStorageKey),

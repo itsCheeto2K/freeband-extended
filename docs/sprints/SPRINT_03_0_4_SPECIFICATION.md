@@ -21,6 +21,12 @@
   $$T_{\text{next}} = \frac{L_{\text{next}}}{v_{\text{filtered}}}$$
 - Lead compensation: $d_{\text{lead}} = \min(v_{\text{filtered}} \cdot \tau_{\text{latency}}, 150\text{ m})$ accounts for GPS interval, BLE write/session latency, and user reaction time.
 
+### Effective Trigger Distance Audit (§7 Sprint 3.0.5)
+- **Formula:** `effectiveTrigger = milestone + min(filteredSpeed * estimatedLatencySeconds, 150.0)`
+  - Standard Early (`200 m`): max `350 m` (at $\ge 50\text{ m/s}$ or `latency = 6s` & `25 m/s`); at urban `10 m/s` & `3.0 s` latency, `effectiveTrigger = 230 m` (does NOT fire prematurely at `250+ m`).
+  - Standard Near (`50 m`): max `200 m`; at `10 m/s` & `3.0 s`, `effectiveTrigger = 80 m`.
+- **Why premature alerts occurred previously (pre-3.0.1):** Euclidean `< 28m` step-advance lockup caused `currentStepIndex` to advance with stale distance or track wrong `MKRoute.Step` endpoints; now `StepAnchor.triggerAlongRoute` measures cumulative along-route distance to the actual maneuver start (`i >= 1`) and `pendingWatchAlert` is revalidated against `sessionID`, `routeRevisionID`, and `stepIndex >= currentStepIndex` before BLE dispatch.
+
 ## 3. Compound Maneuver Detection
 - **Experimental Threshold:** $T_{\text{next}} \le 8.0\text{ s}$ when $v_{\text{filtered}} \ge 0.5\text{ m/s}$, or distance fallback $L_{\text{next}} \le 55.0\text{ m}$ when speed is unavailable/stationary.
 - **Format:** Maximum 2 maneuvers in chronological order; line 3 prioritizes `"Sau \(formatWatchDistance(L_next)) \(nextSymbol) \(nextAction)"` over street name.
