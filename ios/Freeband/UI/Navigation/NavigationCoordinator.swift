@@ -188,6 +188,14 @@ final class NavigationCoordinator: ObservableObject {
         selectedRouteOption?.id == routeOptions.first?.id
     }
 
+    var activeManeuver: ActionableManeuverAnchor? {
+        sequenceController.activeAnchor
+    }
+
+    var upcomingManeuver: ActionableManeuverAnchor? {
+        sequenceController.nextAnchor
+    }
+
     var currentStep: MKRoute.Step? {
         guard stepAnchors.indices.contains(currentStepIndex) else { return nil }
         return stepAnchors[currentStepIndex].step
@@ -918,6 +926,10 @@ final class NavigationCoordinator: ObservableObject {
                 rawInstruction: step.instructions
             )
             anchors.append(StepAnchor(step: step, anchor: modelAnchor))
+            diagnostics.record(
+                "ROUTE_STEP",
+                "idx=\(i) start=\(Int(startAlong))m end=\(Int(endAlong))m trig=\(Int(triggerAlong))m stepDist=\(Int(step.distance))m instr=\(step.instructions)"
+            )
             prevEnd = max(endAlong, startAlong)
         }
         stepAnchors = anchors
