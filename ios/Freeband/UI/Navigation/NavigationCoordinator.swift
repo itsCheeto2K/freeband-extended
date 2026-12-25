@@ -916,8 +916,8 @@ final class NavigationCoordinator: ObservableObject {
             let endAlong = CLLocationCoordinate2DIsValid(endCoord)
                 ? (index.match(location: CLLocation(latitude: endCoord.latitude, longitude: endCoord.longitude), previousDistanceAlongRoute: startAlong, elapsedSeconds: nil)?.distanceAlongRoute ?? (startAlong + step.distance))
                 : (startAlong + step.distance)
-            // Avoid i==0 and i==1 colliding at the same endAlong[0] == startAlong[1] intersection
-            let triggerAlong = (i == 0 && steps.count == 1) ? max(endAlong, startAlong) : startAlong
+            // In Apple MapKit MKRoute.Step, `step.polyline` leads up to the maneuver at `endAlong`
+            let triggerAlong = max(endAlong, startAlong)
             let modelAnchor = ActionableManeuverAnchor(
                 stepIndex: i,
                 startAlongRoute: startAlong,

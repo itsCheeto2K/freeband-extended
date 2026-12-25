@@ -373,14 +373,14 @@ MainActor.assumeIsolated {
     let at225 = engine.evaluateTurn(stepIndex: 1, rawInstruction: "Turn right onto Lê Lợi", distanceMeters: 225, speedMetersPerSecond: 10)
     check(at225.candidate != nil && at225.candidate!.milestoneMeters == 200, "200m milestone must fire at 225m <= 230m")
 
-    // 12. Sprint 3.0.5 P0 Addendum: Strict Sequential Maneuver Processing (200m -> 20m -> 30m)
+    // 12. Sprint 3.0.5 P0 Addendum: Strict Sequential Maneuver Processing (endAlong anchors: 200m -> 20m -> 30m)
     var seqCtrl = ManeuverSequenceController()
     let routeAnchors = [
-        ActionableManeuverAnchor(stepIndex: 0, startAlongRoute: 0, endAlongRoute: 100, triggerAlongRoute: 0, rawInstruction: "Proceed on Start"),
-        ActionableManeuverAnchor(stepIndex: 1, startAlongRoute: 100, endAlongRoute: 300, triggerAlongRoute: 100, rawInstruction: "Turn right onto Road A"),
-        ActionableManeuverAnchor(stepIndex: 2, startAlongRoute: 300, endAlongRoute: 320, triggerAlongRoute: 300, rawInstruction: "Turn left onto Alley B"),
-        ActionableManeuverAnchor(stepIndex: 3, startAlongRoute: 320, endAlongRoute: 350, triggerAlongRoute: 320, rawInstruction: "Turn right onto Road C"),
-        ActionableManeuverAnchor(stepIndex: 4, startAlongRoute: 350, endAlongRoute: 500, triggerAlongRoute: 350, rawInstruction: "Turn left onto Road D")
+        ActionableManeuverAnchor(stepIndex: 0, startAlongRoute: 0, endAlongRoute: 20, triggerAlongRoute: 20, rawInstruction: "Proceed on Start"),
+        ActionableManeuverAnchor(stepIndex: 1, startAlongRoute: 20, endAlongRoute: 100, triggerAlongRoute: 100, rawInstruction: "Turn right onto Road A"),
+        ActionableManeuverAnchor(stepIndex: 2, startAlongRoute: 100, endAlongRoute: 300, triggerAlongRoute: 300, rawInstruction: "Turn left onto Alley B"),
+        ActionableManeuverAnchor(stepIndex: 3, startAlongRoute: 300, endAlongRoute: 320, triggerAlongRoute: 320, rawInstruction: "Turn right onto Road C"),
+        ActionableManeuverAnchor(stepIndex: 4, startAlongRoute: 320, endAlongRoute: 350, triggerAlongRoute: 350, rawInstruction: "Turn left onto Road D")
     ]
     seqCtrl.configure(anchors: routeAnchors)
     check(seqCtrl.activeIndex == 1, "Initial active maneuver must be step 1 (Road A), skipping non-turn departure")
