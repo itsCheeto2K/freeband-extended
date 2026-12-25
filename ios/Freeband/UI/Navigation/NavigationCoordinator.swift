@@ -121,17 +121,7 @@ final class NavigationCoordinator: ObservableObject {
 
     private struct StepAnchor {
         let step: MKRoute.Step
-        let startAlongRoute: CLLocationDistance
-        let endAlongRoute: CLLocationDistance
-        let triggerAlongRoute: CLLocationDistance
-    }
-
-    private struct PendingWatchAlert {
-        let candidate: WatchAlertCandidate?
-        let key: String
-        let title: String
-        let body: String
-        var retryCount: Int
+        let anchor: ActionableManeuverAnchor
     }
 
     enum ReroutingState: String {
@@ -159,14 +149,14 @@ final class NavigationCoordinator: ObservableObject {
     private var lastValidGPSLocation: CLLocation?
     private var activeGeometryIndex: RouteGeometryIndex?
     private var stepAnchors: [StepAnchor] = []
+    private var sequenceController = ManeuverSequenceController()
     private var lastMatchTimestamp: Date?
-    private var pendingWatchAlert: PendingWatchAlert?
+    private var pendingWatchAlert: ChronologicalPendingAlert?
     private var hasActiveDispatch = false
     var pendingAlertCount: Int { pendingWatchAlert == nil ? 0 : 1 }
 
     private static let savedTripsKey = "freeband.nav.savedTrips"
     private static let maxPendingRetries = 3
-    private static let maxManeuverPassMeters: CLLocationDistance = 15
     private static let arrivalThresholdMeters: CLLocationDistance = 35
 
     var transportMode: PlaceTransportMode {
@@ -620,30 +610,32 @@ final class NavigationCoordinator: ObservableObject {
             }
         }
 
-        // 3. Advance maneuvers along route distance (adaptive pass margin; only when match is not .low)
+        // 3. Strict sequential maneuver progression (never skips short segments; lookahead is read-only)
         if !stepAnchors.isEmpty {
             let progress = distanceAlongActiveRoute
-            if lastMatchConfidence != .low {
-                while currentStepIndex + 1 < stepAnchors.count {
-                    let anchor = stepAnchors[currentStepIndex]
-                    let nextAnchor = stepAnchors[currentStepIndex + 1]
-                    let gapToNext = max(0, nextAnchor.triggerAlongRoute - anchor.triggerAlongRoute)
-                    let adaptivePass = min(Self.maxManeuverPassMeters, max(3.0, gapToNext * 0.45))
-                    if progress >= anchor.triggerAlongRoute + adaptivePass {
-                        alertEngine.markManeuverCompleted(stepIndex: currentStepIndex)
-                        if pendingWatchAlert?.candidate?.stepIndex == currentStepIndex {
-                            pendingWatchAlert = nil
-                        }
-                        diagnostics.record("STEP_ADVANCE", "completed step=\(currentStepIndex) along=\(Int(progress))m gap=\(Int(gapToNext))m")
-                        currentStepIndex += 1
-                    } else {
-                        break
+            let stepEvents = sequenceController.advance(distanceAlongRoute: progress, confidence: lastMatchConfidence)
+            for evt in stepEvents {
+                if evt.kind == "STEP_ADVANCE" {
+                    alertEngine.markManeuverCompleted(stepIndex: evt.stepIndex)
+                    if pendingWatchAlert?.candidate?.stepIndex == evt.stepIndex {
+                        pendingWatchAlert = nil
                     }
+                    diagnostics.record(
+                        "STEP_ADVANCE",
+                        "completed=\(evt.stepIndex) next=\(sequenceController.activeIndex) along=\(Int(evt.alongRoute))m tol=\(Int(evt.tolerance))m reason=\(evt.reason)"
+                    )
+                } else if evt.kind == "MISSED_MANEUVER" {
+                    alertEngine.markManeuverCompleted(stepIndex: evt.stepIndex)
+                    diagnostics.record(
+                        "MISSED_MANEUVER",
+                        "step=\(evt.stepIndex) along=\(Int(evt.alongRoute))m tol=\(Int(evt.tolerance))m reason=\(evt.reason)"
+                    )
                 }
             }
+            currentStepIndex = sequenceController.activeIndex
 
             let activeIdx = min(currentStepIndex, stepAnchors.count - 1)
-            let activeAnchor = stepAnchors[activeIdx]
+            let activeAnchor = stepAnchors[activeIdx].anchor
             let distToManeuver = max(0, activeAnchor.triggerAlongRoute - progress)
             distanceToNextTurn = distToManeuver
 
@@ -653,14 +645,14 @@ final class NavigationCoordinator: ObservableObject {
                 ManeuverLookaheadItem(
                     stepIndex: idx,
                     routeRevisionID: rev,
-                    triggerAlongRoute: stepAnchors[idx].triggerAlongRoute,
-                    rawInstruction: stepAnchors[idx].step.instructions
+                    triggerAlongRoute: stepAnchors[idx].anchor.triggerAlongRoute,
+                    rawInstruction: stepAnchors[idx].anchor.rawInstruction
                 )
             }
 
             let eval = alertEngine.evaluateTurn(
                 stepIndex: activeIdx,
-                rawInstruction: activeAnchor.step.instructions,
+                rawInstruction: activeAnchor.rawInstruction,
                 distanceMeters: distToManeuver,
                 speedMetersPerSecond: userLocation.speed,
                 lookahead: lookahead
@@ -808,6 +800,7 @@ final class NavigationCoordinator: ObservableObject {
         activeRoute = nil
         activeGeometryIndex = nil
         stepAnchors = []
+        sequenceController.configure(anchors: [])
         displayedUserCoordinate = nil
         lastMatchConfidence = .low
         lastCrossTrackDistance = 0
@@ -914,17 +907,21 @@ final class NavigationCoordinator: ObservableObject {
             let endAlong = CLLocationCoordinate2DIsValid(endCoord)
                 ? (index.match(location: CLLocation(latitude: endCoord.latitude, longitude: endCoord.longitude), previousDistanceAlongRoute: startAlong, elapsedSeconds: nil)?.distanceAlongRoute ?? (startAlong + step.distance))
                 : (startAlong + step.distance)
-            let triggerAlong = (i == 0) ? endAlong : startAlong
-            anchors.append(StepAnchor(step: step, startAlongRoute: startAlong, endAlongRoute: max(endAlong, startAlong), triggerAlongRoute: triggerAlong))
+            // Avoid i==0 and i==1 colliding at the same endAlong[0] == startAlong[1] intersection
+            let triggerAlong = (i == 0 && steps.count == 1) ? max(endAlong, startAlong) : startAlong
+            let modelAnchor = ActionableManeuverAnchor(
+                stepIndex: i,
+                startAlongRoute: startAlong,
+                endAlongRoute: max(endAlong, startAlong),
+                triggerAlongRoute: triggerAlong,
+                rawInstruction: step.instructions
+            )
+            anchors.append(StepAnchor(step: step, anchor: modelAnchor))
             prevEnd = max(endAlong, startAlong)
         }
         stepAnchors = anchors
-
-        if anchors.count > 1, Self.isDepartureStep(anchors[0].step.instructions) {
-            currentStepIndex = 1
-        } else {
-            currentStepIndex = 0
-        }
+        sequenceController.configure(anchors: anchors.map(\.anchor))
+        currentStepIndex = sequenceController.activeIndex
 
         // Post-reroute position reacquisition on the newly committed route
         if let gps = latestGPS, let match = index.match(location: gps, previousDistanceAlongRoute: nil, elapsedSeconds: nil) {
@@ -935,18 +932,12 @@ final class NavigationCoordinator: ObservableObject {
                 displayedUserCoordinate = match.matchedCoordinate
                 distanceAlongActiveRoute = match.distanceAlongRoute
                 reroutingState = .navigating
-                while currentStepIndex + 1 < anchors.count {
-                    let anchor = anchors[currentStepIndex]
-                    let nextAnchor = anchors[currentStepIndex + 1]
-                    let gap = max(0, nextAnchor.triggerAlongRoute - anchor.triggerAlongRoute)
-                    let adaptivePass = min(Self.maxManeuverPassMeters, max(3.0, gap * 0.45))
-                    if match.distanceAlongRoute >= anchor.triggerAlongRoute + adaptivePass {
-                        alertEngine.markManeuverCompleted(stepIndex: currentStepIndex)
-                        currentStepIndex += 1
-                    } else {
-                        break
-                    }
+                let reacquiredEvents = sequenceController.advance(distanceAlongRoute: match.distanceAlongRoute, confidence: match.confidence)
+                for evt in reacquiredEvents {
+                    alertEngine.markManeuverCompleted(stepIndex: evt.stepIndex)
+                    diagnostics.record(evt.kind, "reacquire step=\(evt.stepIndex) along=\(Int(evt.alongRoute))m reason=\(evt.reason)")
                 }
+                currentStepIndex = sequenceController.activeIndex
             } else {
                 displayedUserCoordinate = gps.coordinate
                 reroutingState = .reacquiringPosition
@@ -958,7 +949,7 @@ final class NavigationCoordinator: ObservableObject {
         }
 
         if anchors.indices.contains(currentStepIndex) {
-            distanceToNextTurn = max(0, anchors[currentStepIndex].triggerAlongRoute - distanceAlongActiveRoute)
+            distanceToNextTurn = max(0, anchors[currentStepIndex].anchor.triggerAlongRoute - distanceAlongActiveRoute)
         } else {
             distanceToNextTurn = route.distance
         }
@@ -1101,14 +1092,18 @@ final class NavigationCoordinator: ObservableObject {
         }
         guard !model.link.phase.isBusy else {
             if retryCount < Self.maxPendingRetries {
-                let incomingPriority = candidate?.priority ?? .immediateManeuver
-                let existingPriority = pendingWatchAlert?.candidate?.priority ?? .immediateManeuver
-                if pendingWatchAlert == nil || incomingPriority <= existingPriority {
-                    pendingWatchAlert = PendingWatchAlert(candidate: candidate, key: key, title: title, body: body, retryCount: retryCount)
+                if let existing = pendingWatchAlert {
+                    if existing.shouldBeReplaced(by: candidate) {
+                        pendingWatchAlert = ChronologicalPendingAlert(candidate: candidate, key: key, title: title, body: body, retryCount: retryCount)
+                        watchNotificationStatus = "Đang chờ đồng hồ rảnh..."
+                        diagnostics.record("QUEUE_REPLACE", "key=\(key) step=\(candidate?.stepIndex ?? -1) retry=\(retryCount)")
+                    } else {
+                        diagnostics.record("ALERT_SUPPRESSED", "FUTURE_STEP_BLOCKED key=\(key) activeStep=\(existing.candidate?.stepIndex ?? -1)")
+                    }
+                } else {
+                    pendingWatchAlert = ChronologicalPendingAlert(candidate: candidate, key: key, title: title, body: body, retryCount: retryCount)
                     watchNotificationStatus = "Đang chờ đồng hồ rảnh..."
                     diagnostics.record("ALERT_QUEUED", "\(AlertSuppressionReason.bleBusy.rawValue) key=\(key) retry=\(retryCount)")
-                } else {
-                    diagnostics.record("ALERT_SUPPRESSED", "LOWER_PRIORITY_QUEUED key=\(key)")
                 }
             } else {
                 diagnostics.record("ALERT_SUPPRESSED", AlertSuppressionReason.retryLimitReached.rawValue)

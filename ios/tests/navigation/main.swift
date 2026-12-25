@@ -372,6 +372,73 @@ MainActor.assumeIsolated {
     check(at250.candidate == nil, "200m milestone with 30m lead (230m trigger) must NOT fire prematurely at 250m")
     let at225 = engine.evaluateTurn(stepIndex: 1, rawInstruction: "Turn right onto Lê Lợi", distanceMeters: 225, speedMetersPerSecond: 10)
     check(at225.candidate != nil && at225.candidate!.milestoneMeters == 200, "200m milestone must fire at 225m <= 230m")
+
+    // 12. Sprint 3.0.5 P0 Addendum: Strict Sequential Maneuver Processing (200m -> 20m -> 30m)
+    var seqCtrl = ManeuverSequenceController()
+    let routeAnchors = [
+        ActionableManeuverAnchor(stepIndex: 0, startAlongRoute: 0, endAlongRoute: 100, triggerAlongRoute: 0, rawInstruction: "Proceed on Start"),
+        ActionableManeuverAnchor(stepIndex: 1, startAlongRoute: 100, endAlongRoute: 300, triggerAlongRoute: 100, rawInstruction: "Turn right onto Road A"),
+        ActionableManeuverAnchor(stepIndex: 2, startAlongRoute: 300, endAlongRoute: 320, triggerAlongRoute: 300, rawInstruction: "Turn left onto Alley B"),
+        ActionableManeuverAnchor(stepIndex: 3, startAlongRoute: 320, endAlongRoute: 350, triggerAlongRoute: 320, rawInstruction: "Turn right onto Road C"),
+        ActionableManeuverAnchor(stepIndex: 4, startAlongRoute: 350, endAlongRoute: 500, triggerAlongRoute: 350, rawInstruction: "Turn left onto Road D")
+    ]
+    seqCtrl.configure(anchors: routeAnchors)
+    check(seqCtrl.activeIndex == 1, "Initial active maneuver must be step 1 (Road A), skipping non-turn departure")
+
+    engine.startNewSession()
+    engine.estimatedLatencySeconds = 0
+    engine.verbosity = .standard
+    var firedSteps: [Int] = []
+    let tracePositions: [CLLocationDistance] = [60, 116, 260, 310, 330, 345, 366]
+    for pos in tracePositions {
+        let evts = seqCtrl.advance(distanceAlongRoute: pos, confidence: .high)
+        for e in evts where e.kind == "STEP_ADVANCE" {
+            engine.markManeuverCompleted(stepIndex: e.stepIndex)
+        }
+        guard let active = seqCtrl.activeAnchor else { continue }
+        let dist = max(0, active.triggerAlongRoute - pos)
+        let rev = engine.routeRevisionID
+        let laEnd = min(active.stepIndex + 3, routeAnchors.count)
+        let la = (active.stepIndex..<laEnd).map { idx in
+            ManeuverLookaheadItem(stepIndex: idx, routeRevisionID: rev, triggerAlongRoute: routeAnchors[idx].triggerAlongRoute, rawInstruction: routeAnchors[idx].rawInstruction)
+        }
+        let eval = engine.evaluateTurn(stepIndex: active.stepIndex, rawInstruction: active.rawInstruction, distanceMeters: dist, speedMetersPerSecond: 6, lookahead: la)
+        if let c = eval.candidate {
+            engine.confirmDispatched(c)
+            if firedSteps.last != c.stepIndex {
+                firedSteps.append(c.stepIndex)
+            }
+        }
+    }
+    check(firedSteps == [1, 2, 3, 4], "Every maneuver (Road A -> Alley B 20m -> Road C 30m -> Road D) must fire in strict order, got \(firedSteps)")
+
+    // Single medium-confidence drift sample past trigger must NOT consume maneuver
+    var driftCtrl = ManeuverSequenceController()
+    driftCtrl.configure(anchors: routeAnchors)
+    let drift1 = driftCtrl.advance(distanceAlongRoute: 118, confidence: .medium)
+    check(drift1.isEmpty && driftCtrl.activeIndex == 1, "Single medium-confidence spike must not advance maneuver")
+    let drift2 = driftCtrl.advance(distanceAlongRoute: 120, confidence: .medium)
+    check(drift2.count == 1 && driftCtrl.activeIndex == 2, "Sustained medium-confidence pass must advance step 1 -> 2")
+
+    // ChronologicalPendingAlert: future step must NOT overwrite active step; same-step NEAR supersedes EARLY
+    let activeEarlyCand = WatchAlertCandidate(
+        sessionID: engine.sessionID, routeRevisionID: 0, stepIndex: 1, milestoneMeters: 200,
+        stage: .earlyAlertSent, priority: .earlyManeuver, isContinuation: false,
+        message: WatchAlertMessage(key: "k1", title: "200m", body: "→ Rẽ phải")
+    )
+    let futureNearCand = WatchAlertCandidate(
+        sessionID: engine.sessionID, routeRevisionID: 0, stepIndex: 2, milestoneMeters: 50,
+        stage: .nearAlertSent, priority: .immediateManeuver, isContinuation: false,
+        message: WatchAlertMessage(key: "k2", title: "50m", body: "← Rẽ trái")
+    )
+    let sameStepNearCand = WatchAlertCandidate(
+        sessionID: engine.sessionID, routeRevisionID: 0, stepIndex: 1, milestoneMeters: 50,
+        stage: .nearAlertSent, priority: .immediateManeuver, isContinuation: false,
+        message: WatchAlertMessage(key: "k3", title: "50m", body: "→ Rẽ phải")
+    )
+    let slot = ChronologicalPendingAlert(candidate: activeEarlyCand, key: "k1", title: "200m", body: "→ Rẽ phải", retryCount: 0)
+    check(!slot.shouldBeReplaced(by: futureNearCand), "Future maneuver must NEVER overwrite still-actionable current maneuver")
+    check(slot.shouldBeReplaced(by: sameStepNearCand), "Same-maneuver NEAR alert may supersede EARLY alert")
 }
 
 print("PASS: \(passedCount) production Swift navigation assertions passed.")
