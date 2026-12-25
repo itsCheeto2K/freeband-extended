@@ -251,7 +251,7 @@ enum WatchNotificationFormatter {
                     (lower.contains("exit") || lower.contains("lối ra")) {
             kind = .roundaboutExit
             if let exitNum = extractExitNumber(from: lower) {
-                action = "Ra lối ra số \(exitNum)"
+                action = "Ra lối ra - \(exitNum)"
             } else {
                 action = "Ra lối ra"
             }
@@ -288,15 +288,26 @@ enum WatchNotificationFormatter {
     }
 
     private static func extractExitNumber(from lower: String) -> Int? {
-        let pattern = #"(?:exit|lối ra(?:\s*số)?)\s*(\d+)|(\d+)(?:st|nd|rd|th)?\s+exit"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        let range = NSRange(lower.startIndex..., in: lower)
-        guard let match = regex.firstMatch(in: lower, range: range) else { return nil }
-        for idx in 1..<match.numberOfRanges {
-            let r = match.range(at: idx)
-            if r.location != NSNotFound, let swiftRange = Range(r, in: lower) {
-                return Int(lower[swiftRange])
+        let pattern = #"(?:exit|lối ra(?:\s*(?:số|thứ))?)\s*(\d+)|(\d+)(?:st|nd|rd|th)?\s+exit"#
+        if let regex = try? NSRegularExpression(pattern: pattern) {
+            let range = NSRange(lower.startIndex..., in: lower)
+            if let match = regex.firstMatch(in: lower, range: range) {
+                for idx in 1..<match.numberOfRanges {
+                    let r = match.range(at: idx)
+                    if r.location != NSNotFound, let swiftRange = Range(r, in: lower) {
+                        return Int(lower[swiftRange])
+                    }
+                }
             }
+        }
+        let wordMap: [(String, Int)] = [
+            ("thứ nhất", 1), ("thứ hai", 2), ("thứ ba", 3), ("thứ tư", 4), ("thứ năm", 5),
+            ("thứ sáu", 6), ("thứ bảy", 7), ("thứ tám", 8), ("thứ chín", 9), ("thứ mười", 10),
+            ("first exit", 1), ("second exit", 2), ("third exit", 3), ("fourth exit", 4),
+            ("fifth exit", 5), ("sixth exit", 6), ("seventh exit", 7), ("eighth exit", 8)
+        ]
+        for (phrase, num) in wordMap where lower.contains(phrase) {
+            return num
         }
         return nil
     }

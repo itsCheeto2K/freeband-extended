@@ -56,7 +56,7 @@ enum NavigationManeuverKind: String, Codable, CaseIterable, Identifiable {
         case .uTurnLeft: return "Quay đầu trái"
         case .uTurnRight: return "Quay đầu phải"
         case .roundabout: return "Vào vòng xoay"
-        case .roundaboutExit: return "Ra lối ra số 2"
+        case .roundaboutExit: return "Ra lối ra - 2"
         case .navigationStarted: return "Bắt đầu điều hướng"
         case .arrival: return "Đến nơi"
         }
