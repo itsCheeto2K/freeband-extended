@@ -754,6 +754,7 @@ final class NavigationCoordinator: ObservableObject {
         switch phase {
         case .done:
             hasActiveDispatch = false
+            watchNotificationStatus = "Đã gửi đến đồng hồ"
             diagnostics.record("DISPATCH_COMPLETED", "ble_session=done")
         case .failed(let message):
             hasActiveDispatch = false
