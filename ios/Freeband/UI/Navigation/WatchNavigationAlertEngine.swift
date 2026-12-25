@@ -36,6 +36,26 @@ enum WatchAlertVerbosity: String, CaseIterable, Identifiable {
     }
 }
 
+/// Deterministic notification priority (lower rawValue = higher priority).
+enum WatchNotificationPriority: Int, Codable, Comparable {
+    case immediateManeuver = 1
+    case compoundManeuver = 2
+    case earlyManeuver = 3
+    case routeContinuation = 4
+
+    static func < (lhs: WatchNotificationPriority, rhs: WatchNotificationPriority) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+/// Upcoming maneuver anchor passed from `NavigationCoordinator` for lookahead & compound detection.
+struct ManeuverLookaheadItem: Equatable {
+    let stepIndex: Int
+    let routeRevisionID: Int
+    let triggerAlongRoute: CLLocationDistance
+    let rawInstruction: String
+}
+
 /// Lifecycle state for each maneuver's smartwatch notifications.
 enum ManeuverAlertLifecycle: String, Codable, Equatable {
     case pending = "PENDING"
@@ -58,10 +78,15 @@ struct WatchAlertCandidate: Equatable {
     let stepIndex: Int
     let milestoneMeters: Int
     let stage: ManeuverAlertLifecycle
+    let priority: WatchNotificationPriority
+    let isContinuation: Bool
     let message: WatchAlertMessage
 
     var identityKey: String {
-        "\(sessionID.uuidString)-rev\(routeRevisionID)-step\(stepIndex)-m\(milestoneMeters)-\(stage.rawValue)"
+        if isContinuation {
+            return "\(sessionID.uuidString)-rev\(routeRevisionID)-step\(stepIndex)-CONT"
+        }
+        return "\(sessionID.uuidString)-rev\(routeRevisionID)-step\(stepIndex)-m\(milestoneMeters)-\(stage.rawValue)"
     }
 }
 
@@ -91,6 +116,45 @@ enum WatchNotificationFormatter {
         } else {
             body = actionLine
         }
+        return WatchAlertMessage(key: key, title: distanceLine, body: body)
+    }
+
+    static func formatCompoundTurn(
+        key: String,
+        distanceMeters: CLLocationDistance,
+        rawInstruction: String,
+        nextGapMeters: CLLocationDistance,
+        nextRawInstruction: String,
+        style: NavigationArrowStyle = currentArrowStyle
+    ) -> WatchAlertMessage {
+        let distanceLine = formatWatchDistance(distanceMeters)
+        let first = parseInstruction(rawInstruction, style: style)
+        let firstLine = first.symbol.isEmpty ? first.action : "\(first.symbol) \(first.action)"
+
+        let second = parseInstruction(nextRawInstruction, style: style)
+        let secondAction = second.symbol.isEmpty ? second.action : "\(second.symbol) \(second.action)"
+        let nextDistText = formatWatchDistance(nextGapMeters)
+        let compoundLine = NavigationArrowRegistry.truncateUTF8PreservingGraphemes(
+            "Sau \(nextDistText) \(secondAction)",
+            maxUTF8Bytes: 72
+        )
+        return WatchAlertMessage(key: key, title: distanceLine, body: "\(firstLine)\n\(compoundLine)")
+    }
+
+    static func formatContinuation(
+        key: String,
+        distanceMeters: CLLocationDistance,
+        streetName: String,
+        style: NavigationArrowStyle = currentArrowStyle
+    ) -> WatchAlertMessage {
+        let distanceLine = formatWatchDistance(distanceMeters)
+        let straightSym = NavigationArrowRegistry.resolvedSymbol(for: .straight, globalStyle: style)
+        let actionLine = straightSym.isEmpty ? "Đi thẳng" : "\(straightSym) Đi thẳng"
+        let cleanStreet = NavigationArrowRegistry.truncateUTF8PreservingGraphemes(
+            streetName.trimmingCharacters(in: .whitespacesAndNewlines),
+            maxUTF8Bytes: 72
+        )
+        let body = cleanStreet.isEmpty ? actionLine : "\(actionLine)\n\(cleanStreet)"
         return WatchAlertMessage(key: key, title: distanceLine, body: body)
     }
 
@@ -251,7 +315,13 @@ final class WatchNavigationAlertEngine: ObservableObject {
     private(set) var routeRevisionID: Int = 0
     private var maneuverStates: [Int: ManeuverAlertLifecycle] = [:]
     private var dispatchedMilestoneKeys: Set<String> = []
+    private var firedContinuationKeys: Set<String> = []
+    private var filteredSpeedMetersPerSecond: CLLocationSpeed?
+
     private static let maxLeadCompensationMeters: CLLocationDistance = 150
+    static let longSegmentMinMeters: CLLocationDistance = 500
+    static let compoundTimeThresholdSeconds: TimeInterval = 8.0
+    static let compoundDistanceFallbackMeters: CLLocationDistance = 55.0
 
     var verbosity: WatchAlertVerbosity {
         get { WatchAlertVerbosity(rawValue: storedVerbosity) ?? .standard }
@@ -267,17 +337,23 @@ final class WatchNavigationAlertEngine: ObservableObject {
         routeRevisionID = 0
         maneuverStates.removeAll()
         dispatchedMilestoneKeys.removeAll()
+        firedContinuationKeys.removeAll()
+        filteredSpeedMetersPerSecond = nil
     }
 
     func resetForReroute() {
         routeRevisionID += 1
         maneuverStates.removeAll()
         dispatchedMilestoneKeys.removeAll()
+        firedContinuationKeys.removeAll()
+        filteredSpeedMetersPerSecond = nil
     }
 
     func reset() {
         maneuverStates.removeAll()
         dispatchedMilestoneKeys.removeAll()
+        firedContinuationKeys.removeAll()
+        filteredSpeedMetersPerSecond = nil
     }
 
     func markManeuverCompleted(stepIndex: Int) {
@@ -288,23 +364,54 @@ final class WatchNavigationAlertEngine: ObservableObject {
         maneuverStates[stepIndex] ?? .pending
     }
 
-    /// Evaluates whether the current maneuver crossed a speed-compensated milestone threshold.
-    /// Returns a candidate WITHOUT marking it dispatched; call `confirmDispatched(_:)` once BLE send starts.
+    /// Evaluates deterministic priority:
+    /// 1. Immediate actionable maneuver
+    /// 2. Compound maneuver alert (when next maneuver is within 8s or 55m fallback)
+    /// 3. Early maneuver alert
+    /// 4. Route continuation alert (long uninterrupted segment >= 500m, once per segment)
     func evaluateTurn(
         stepIndex: Int,
         rawInstruction: String,
         distanceMeters: CLLocationDistance,
-        speedMetersPerSecond: CLLocationSpeed
+        speedMetersPerSecond: CLLocationSpeed,
+        lookahead: [ManeuverLookaheadItem] = []
     ) -> (candidate: WatchAlertCandidate?, suppressedReason: AlertSuppressionReason?) {
         let currentState = maneuverStates[stepIndex] ?? .pending
         if currentState == .completed {
             return (nil, .maneuverCompleted)
         }
 
-        let validSpeed = speedMetersPerSecond >= 0.5 ? min(speedMetersPerSecond, 35.0) : 0
+        // Exponentially smooth valid GPS speed; treat < 0.5 m/s or > 35 m/s as unavailable/stationary
+        let instantSpeed: CLLocationSpeed? = (speedMetersPerSecond >= 0.5 && speedMetersPerSecond <= 35.0) ? speedMetersPerSecond : nil
+        if let s = instantSpeed {
+            filteredSpeedMetersPerSecond = filteredSpeedMetersPerSecond.map { 0.4 * s + 0.6 * $0 } ?? s
+        } else if speedMetersPerSecond >= 0 && speedMetersPerSecond < 0.5 {
+            filteredSpeedMetersPerSecond = nil
+        }
+
+        let validSpeed = filteredSpeedMetersPerSecond ?? 0
         let leadMeters = min(validSpeed * max(estimatedLatencySeconds, 0), Self.maxLeadCompensationMeters)
 
-        // Check from closest milestone outward so threshold skips fire the most urgent stage
+        // Determine if consecutive maneuver i+1 qualifies as a compound maneuver
+        let compoundNext: (gap: CLLocationDistance, instruction: String)? = {
+            guard lookahead.count >= 2 else { return nil }
+            let first = lookahead[0]
+            let second = lookahead[1]
+            guard first.routeRevisionID == routeRevisionID,
+                  second.routeRevisionID == routeRevisionID,
+                  first.stepIndex == stepIndex else {
+                return nil
+            }
+            let gap = max(0, second.triggerAlongRoute - first.triggerAlongRoute)
+            if let spd = filteredSpeedMetersPerSecond, spd >= 0.5 {
+                let tNext = gap / spd
+                return tNext <= Self.compoundTimeThresholdSeconds ? (gap, second.rawInstruction) : nil
+            } else {
+                return gap <= Self.compoundDistanceFallbackMeters ? (gap, second.rawInstruction) : nil
+            }
+        }()
+
+        // Priority 1–3: Check actionable maneuver milestones (closest outward)
         let ordered = verbosity.milestonesMeters.sorted(by: <)
         let nearThreshold = ordered.first ?? 50
 
@@ -318,30 +425,75 @@ final class WatchNavigationAlertEngine: ObservableObject {
 
             let effectiveTrigger = milestone + leadMeters
             if distanceMeters <= effectiveTrigger {
-                let message = WatchNotificationFormatter.formatTurn(
-                    key: identity,
-                    distanceMeters: distanceMeters,
-                    rawInstruction: rawInstruction
-                )
+                let message: WatchAlertMessage
+                let priority: WatchNotificationPriority
+                if let next = compoundNext {
+                    priority = stage == .nearAlertSent ? .immediateManeuver : .compoundManeuver
+                    message = WatchNotificationFormatter.formatCompoundTurn(
+                        key: identity,
+                        distanceMeters: distanceMeters,
+                        rawInstruction: rawInstruction,
+                        nextGapMeters: next.gap,
+                        nextRawInstruction: next.instruction
+                    )
+                } else {
+                    priority = stage == .nearAlertSent ? .immediateManeuver : .earlyManeuver
+                    message = WatchNotificationFormatter.formatTurn(
+                        key: identity,
+                        distanceMeters: distanceMeters,
+                        rawInstruction: rawInstruction
+                    )
+                }
                 let candidate = WatchAlertCandidate(
                     sessionID: sessionID,
                     routeRevisionID: routeRevisionID,
                     stepIndex: stepIndex,
                     milestoneMeters: Int(milestone),
                     stage: stage,
+                    priority: priority,
+                    isContinuation: false,
                     message: message
                 )
                 return (candidate, nil)
             }
         }
 
+        // Priority 4: Route continuation alert on long uninterrupted segment (>= 500m, turn not imminent)
+        let maxTrigger = (ordered.last ?? 200) + leadMeters
+        let contKey = "\(sessionID.uuidString)-rev\(routeRevisionID)-step\(stepIndex)-CONT"
+        if distanceMeters >= Self.longSegmentMinMeters,
+           distanceMeters > maxTrigger + 100,
+           !firedContinuationKeys.contains(contKey) {
+            let parsed = WatchNotificationFormatter.parseInstruction(rawInstruction)
+            let message = WatchNotificationFormatter.formatContinuation(
+                key: contKey,
+                distanceMeters: distanceMeters,
+                streetName: parsed.street
+            )
+            let candidate = WatchAlertCandidate(
+                sessionID: sessionID,
+                routeRevisionID: routeRevisionID,
+                stepIndex: stepIndex,
+                milestoneMeters: Int(distanceMeters),
+                stage: .pending,
+                priority: .routeContinuation,
+                isContinuation: true,
+                message: message
+            )
+            return (candidate, nil)
+        }
+
         return (nil, nil)
     }
 
-    /// Marks the candidate (and any farther milestones for the same step) as dispatched after BLE handoff.
+    /// Marks the candidate (or continuation event) as dispatched after BLE handoff.
     func confirmDispatched(_ candidate: WatchAlertCandidate) {
         guard candidate.sessionID == sessionID,
               candidate.routeRevisionID == routeRevisionID else {
+            return
+        }
+        if candidate.isContinuation {
+            firedContinuationKeys.insert(candidate.identityKey)
             return
         }
         dispatchedMilestoneKeys.insert(candidate.identityKey)

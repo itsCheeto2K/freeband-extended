@@ -265,6 +265,74 @@ MainActor.assumeIsolated {
 
     // Clean up test overrides
     UserDefaults.standard.removeObject(forKey: NavigationArrowRegistry.overridesStorageKey)
+
+    // 10. Sprint 3.0.4 Long segments (RouteContinuationAlert), Lookahead, Compound Maneuvers & Priority
+    engine.startNewSession()
+    engine.estimatedLatencySeconds = 0
+    engine.verbosity = .standard // [200, 50]
+
+    for longDist in [500.0, 1000.0, 2000.0, 5000.0, 10000.0] {
+        engine.startNewSession()
+        let rev = engine.routeRevisionID
+        let cont1 = engine.evaluateTurn(
+            stepIndex: 1,
+            rawInstruction: "Turn right onto Võ Văn Kiệt",
+            distanceMeters: longDist,
+            speedMetersPerSecond: 10,
+            lookahead: [ManeuverLookaheadItem(stepIndex: 1, routeRevisionID: rev, triggerAlongRoute: longDist, rawInstruction: "Turn right onto Võ Văn Kiệt")]
+        )
+        check(cont1.candidate != nil && cont1.candidate!.isContinuation, "Long segment \(Int(longDist))m must emit continuation alert")
+        check(cont1.candidate!.priority == .routeContinuation, "Continuation priority must be .routeContinuation")
+        check(cont1.candidate!.message.body == "↑ Đi thẳng\nVõ Văn Kiệt", "Continuation must format with ↑ Đi thẳng and street name")
+        engine.confirmDispatched(cont1.candidate!)
+
+        // Next GPS tick on same segment must NOT repeat continuation
+        let contDup = engine.evaluateTurn(stepIndex: 1, rawInstruction: "Turn right onto Võ Văn Kiệt", distanceMeters: longDist - 30, speedMetersPerSecond: 10)
+        check(contDup.candidate == nil, "Continuation must emit at most once per segment")
+
+        // Approaching turn at 180m must still fire early turn alert normally
+        let turnAfterLong = engine.evaluateTurn(stepIndex: 1, rawInstruction: "Turn right onto Võ Văn Kiệt", distanceMeters: 180, speedMetersPerSecond: 10)
+        check(turnAfterLong.candidate != nil && !turnAfterLong.candidate!.isContinuation, "Turn alert must still fire after continuation")
+    }
+
+    // Compound maneuver detection across 5m, 10m, 20m, 30m, 50m, 100m at 10 m/s (T_next <= 8s => gap <= 80m)
+    for gap in [5.0, 10.0, 20.0, 30.0, 50.0, 100.0] {
+        engine.startNewSession()
+        let rev = engine.routeRevisionID
+        let la = [
+            ManeuverLookaheadItem(stepIndex: 1, routeRevisionID: rev, triggerAlongRoute: 500, rawInstruction: "Turn right onto A"),
+            ManeuverLookaheadItem(stepIndex: 2, routeRevisionID: rev, triggerAlongRoute: 500 + gap, rawInstruction: "Turn left onto B"),
+            ManeuverLookaheadItem(stepIndex: 3, routeRevisionID: rev, triggerAlongRoute: 800, rawInstruction: "Turn right onto C")
+        ]
+        let eval = engine.evaluateTurn(stepIndex: 1, rawInstruction: "Turn right onto A", distanceMeters: 80, speedMetersPerSecond: 10, lookahead: la)
+        check(eval.candidate != nil, "Maneuver 1 must fire at 80m")
+        if gap <= 80 {
+            check(eval.candidate!.priority == .compoundManeuver, "Gap \(gap)m at 10m/s (<=8s) must produce compound alert")
+            check(eval.candidate!.message.body.contains("→ Rẽ phải\nSau "), "Compound body must include first turn and 'Sau <dist> <next>'")
+            check(eval.candidate!.message.body.contains("← Rẽ trái"), "Compound body must include second turn")
+        } else {
+            check(eval.candidate!.priority == .earlyManeuver, "Gap \(gap)m at 10m/s (>8s) must remain normal early alert")
+        }
+        engine.confirmDispatched(eval.candidate!)
+        // Second maneuver must NOT be marked dispatched or completed by compound preview
+        check(engine.state(for: 2) == .pending, "Previewed second maneuver must stay .pending")
+    }
+
+    // Invalid speed (-1) uses 55m distance fallback for compound detection
+    engine.startNewSession()
+    let revInvalidSpd = engine.routeRevisionID
+    let laFallback = [
+        ManeuverLookaheadItem(stepIndex: 1, routeRevisionID: revInvalidSpd, triggerAlongRoute: 500, rawInstruction: "Turn left onto A"),
+        ManeuverLookaheadItem(stepIndex: 2, routeRevisionID: revInvalidSpd, triggerAlongRoute: 540, rawInstruction: "Turn right onto B")
+    ]
+    let fallbackEval = engine.evaluateTurn(stepIndex: 1, rawInstruction: "Turn left onto A", distanceMeters: 45, speedMetersPerSecond: -1, lookahead: laFallback)
+    check(fallbackEval.candidate != nil && fallbackEval.candidate!.priority == .immediateManeuver, "Near threshold must keep .immediateManeuver priority")
+    check(fallbackEval.candidate!.message.body == "← Rẽ trái\nSau 40m → Rẽ phải", "40m gap with invalid speed must use distance fallback compound format")
+
+    // Priority ordering invariant
+    check(WatchNotificationPriority.immediateManeuver < .compoundManeuver, "Immediate > Compound")
+    check(WatchNotificationPriority.compoundManeuver < .earlyManeuver, "Compound > Early")
+    check(WatchNotificationPriority.earlyManeuver < .routeContinuation, "Early > Continuation")
 }
 
 print("PASS: \(passedCount) production Swift navigation assertions passed.")

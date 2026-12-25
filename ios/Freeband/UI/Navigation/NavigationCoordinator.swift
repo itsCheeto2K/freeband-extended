@@ -647,11 +647,23 @@ final class NavigationCoordinator: ObservableObject {
             let distToManeuver = max(0, activeAnchor.triggerAlongRoute - progress)
             distanceToNextTurn = distToManeuver
 
+            let lookaheadEnd = min(activeIdx + 3, stepAnchors.count)
+            let rev = alertEngine.routeRevisionID
+            let lookahead = (activeIdx..<lookaheadEnd).map { idx in
+                ManeuverLookaheadItem(
+                    stepIndex: idx,
+                    routeRevisionID: rev,
+                    triggerAlongRoute: stepAnchors[idx].triggerAlongRoute,
+                    rawInstruction: stepAnchors[idx].step.instructions
+                )
+            }
+
             let eval = alertEngine.evaluateTurn(
                 stepIndex: activeIdx,
                 rawInstruction: activeAnchor.step.instructions,
                 distanceMeters: distToManeuver,
-                speedMetersPerSecond: userLocation.speed
+                speedMetersPerSecond: userLocation.speed,
+                lookahead: lookahead
             )
             if let candidate = eval.candidate {
                 sendWatchAlert(
@@ -1089,9 +1101,15 @@ final class NavigationCoordinator: ObservableObject {
         }
         guard !model.link.phase.isBusy else {
             if retryCount < Self.maxPendingRetries {
-                pendingWatchAlert = PendingWatchAlert(candidate: candidate, key: key, title: title, body: body, retryCount: retryCount)
-                watchNotificationStatus = "Đang chờ đồng hồ rảnh..."
-                diagnostics.record("ALERT_QUEUED", "\(AlertSuppressionReason.bleBusy.rawValue) key=\(key) retry=\(retryCount)")
+                let incomingPriority = candidate?.priority ?? .immediateManeuver
+                let existingPriority = pendingWatchAlert?.candidate?.priority ?? .immediateManeuver
+                if pendingWatchAlert == nil || incomingPriority <= existingPriority {
+                    pendingWatchAlert = PendingWatchAlert(candidate: candidate, key: key, title: title, body: body, retryCount: retryCount)
+                    watchNotificationStatus = "Đang chờ đồng hồ rảnh..."
+                    diagnostics.record("ALERT_QUEUED", "\(AlertSuppressionReason.bleBusy.rawValue) key=\(key) retry=\(retryCount)")
+                } else {
+                    diagnostics.record("ALERT_SUPPRESSED", "LOWER_PRIORITY_QUEUED key=\(key)")
+                }
             } else {
                 diagnostics.record("ALERT_SUPPRESSED", AlertSuppressionReason.retryLimitReached.rawValue)
             }
